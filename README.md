@@ -17,14 +17,14 @@ agy (stdio MCP)
 
 Install Node.js 22.13+, npm, Git and either Codex or `agy` on your `PATH`. `cloudflared`는 Quick Tunnel 또는 Cloudflare Named Tunnel을 사용할 때만 필요합니다.
 
-### Install or upgrade to v0.2.0
+### Install or upgrade to v0.1.1
 
 This release adds managed Git fetch, automatic fast-forward updates and a persistent mirror. It also fixes JSON-only tool requests and tool discovery for clients using MCP `2026-07-28`.
 
-Use the [prebuilt release](https://github.com/scv-kr/scv-withdot/releases/tag/v0.2.0) with npm 12. Choose one stdio client. The first command checks local subscription status without starting a tunnel.
+Use the [prebuilt release](https://github.com/scv-kr/scv-withdot/releases/tag/v0.1.1) with npm 12. Choose one stdio client. The first command checks local subscription status without starting a tunnel.
 
 ```sh
-pkg=https://github.com/scv-kr/scv-withdot/releases/download/v0.2.0/scv-withdot-0.2.0.tgz
+pkg=https://github.com/scv-kr/scv-withdot/releases/download/v0.1.1/scv-withdot-0.1.1.tgz
 npx --yes --allow-remote=root --package="$pkg" scv-withdot events status
 
 # Codex
