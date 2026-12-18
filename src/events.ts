@@ -1,6 +1,8 @@
 import { createHash, createHmac, randomBytes } from 'node:crypto'
-import { lstatSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { lstatSync, readFileSync, writeFileSync } from 'node:fs'
 import { setTimeout as delay } from 'node:timers/promises'
+import { dirname, join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import type { Job, NotifyResult } from './tasks.js'
 
 export const EVENT_NAME = 'task.dispatched'
@@ -17,6 +19,7 @@ export type Subscription = {
   old?: { secret: string; until: number }
   expires: number
   revision: string
+  renewedAt?: string
 }
 
 export type DispatchedEvent = {
@@ -55,11 +58,7 @@ function parseSecret(secret: string): Buffer | null {
 }
 
 function validateUrl(raw: string, allowLocal: boolean): string {
-  if (
-    !raw ||
-    raw.length > 2048 ||
-    /[\x00-\x20\x7f\\]/.test(raw)
-  )
+  if (!raw || raw.length > 2048 || /[\x00-\x20\x7f\\]/.test(raw))
     throw new EventRpcError(-32602, 'Invalid params')
   let url: URL
   try {
@@ -78,12 +77,15 @@ function validateUrl(raw: string, allowLocal: boolean): string {
 }
 
 function sign(key: Buffer, message: string) {
-  return (
-    'v1,' + createHmac('sha256', key).update(message).digest('base64')
-  )
+  return 'v1,' + createHmac('sha256', key).update(message).digest('base64')
 }
 
-function signatureHeader(sub: Subscription, id: string, ts: string, body: string) {
+function signatureHeader(
+  sub: Subscription,
+  id: string,
+  ts: string,
+  body: string,
+) {
   const msg = `${id}.${ts}.${body}`
   const current = parseSecret(sub.secret)
   if (!current) throw Error('Invalid subscription secret')
@@ -100,56 +102,110 @@ function verifiedKey(id: string, secret: string) {
 }
 
 export class EventHub {
-  private feed: Feed = { subscriptions: [], events: [], base: 0, verified: {} }
+  private db: DatabaseSync
   constructor(
-    private file?: string,
+    file?: string,
     private allowLocal = false,
   ) {
+    const path = file ? join(dirname(file), 'events.sqlite') : ':memory:'
     if (file) {
-      const stat = lstatSync(file, { throwIfNoEntry: false })
-      if (stat) {
-        if (!stat.isFile() || stat.mode & 0o077)
-          throw Error('Expected private subscriptions.json')
-        const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<Feed>
-        this.feed = {
-          subscriptions: parsed.subscriptions ?? [],
-          events: parsed.events ?? [],
-          base: parsed.base ?? 0,
-          verified: parsed.verified ?? {},
+      const stat = lstatSync(path, { throwIfNoEntry: false })
+      if (stat && (!stat.isFile() || stat.mode & 0o077))
+        throw Error('Expected private events.sqlite')
+      if (!stat) writeFileSync(path, '', { flag: 'a', mode: 0o600 })
+    }
+    this.db = new DatabaseSync(path)
+    this.db.exec('PRAGMA busy_timeout=5000')
+    this.transaction(() => {
+      const version = this.db.prepare('PRAGMA user_version').get()!.user_version
+      if (version === 1) return
+      if (version !== 0) throw Error('Unsupported event database version')
+      this.db.exec(`
+        CREATE TABLE events(cursor INTEGER PRIMARY KEY, data TEXT NOT NULL);
+        CREATE TABLE subscriptions(id TEXT PRIMARY KEY, data TEXT NOT NULL);
+        CREATE TABLE verified(key TEXT PRIMARY KEY, until_ms INTEGER NOT NULL);
+        CREATE TABLE position(id INTEGER PRIMARY KEY CHECK(id=1), cursor INTEGER NOT NULL);
+      `)
+      let legacy: Partial<Feed> = {}
+      if (file) {
+        const stat = lstatSync(file, { throwIfNoEntry: false })
+        if (stat) {
+          if (!stat.isFile() || stat.mode & 0o077)
+            throw Error('Expected private subscriptions.json')
+          legacy = JSON.parse(readFileSync(file, 'utf8'))
         }
-        this.prune()
       }
+      let cursor = legacy.base ?? 0
+      if (!Number.isSafeInteger(cursor) || cursor < 0)
+        throw Error('Invalid event cursor')
+      for (const event of legacy.events ?? []) {
+        if (event.cursor !== String(++cursor))
+          throw Error('Inconsistent event cursor')
+        this.db
+          .prepare('INSERT INTO events VALUES(?,?)')
+          .run(cursor, JSON.stringify(event))
+      }
+      this.db.prepare('INSERT INTO position VALUES(1,?)').run(cursor)
+      for (const sub of legacy.subscriptions ?? []) this.storeSubscription(sub)
+      for (const [key, until] of Object.entries(legacy.verified ?? {}))
+        this.db.prepare('INSERT INTO verified VALUES(?,?)').run(key, until)
+      this.db.exec('PRAGMA user_version=1')
+    })
+  }
+  private transaction<T>(run: () => T, write = true) {
+    this.db.exec(write ? 'BEGIN IMMEDIATE' : 'BEGIN')
+    try {
+      const result = run()
+      this.db.exec('COMMIT')
+      return result
+    } catch (err) {
+      this.db.exec('ROLLBACK')
+      throw err
     }
   }
-  private persist() {
-    if (!this.file) return
-    const tmp = this.file + '.' + randomBytes(12).toString('hex')
-    writeFileSync(tmp, JSON.stringify(this.feed), { mode: 0o600, flag: 'wx' })
-    renameSync(tmp, this.file)
+  private storeSubscription(sub: Subscription) {
+    this.db
+      .prepare('INSERT OR REPLACE INTO subscriptions VALUES(?,?)')
+      .run(sub.id, JSON.stringify(sub))
   }
-  private prune() {
+  private active() {
     const now = Date.now()
-    this.feed.subscriptions = this.feed.subscriptions.filter(
-      (s) => s.expires > now,
-    )
-    for (const [k, until] of Object.entries(this.feed.verified)) {
-      if (until <= now) delete this.feed.verified[k]
-    }
+    return this.db
+      .prepare('SELECT data FROM subscriptions')
+      .all()
+      .map((row) => JSON.parse(String(row.data)) as Subscription)
+      .filter((s) => s.expires > now)
   }
   private end() {
-    return this.feed.base + this.feed.events.length
+    return Number(
+      this.db.prepare('SELECT cursor FROM position WHERE id=1').get()!.cursor,
+    )
+  }
+  private retained() {
+    return Number(this.db.prepare('SELECT count(*) AS n FROM events').get()!.n)
   }
   status() {
-    this.prune()
-    return {
-      subscriptions: this.feed.subscriptions.map((s) => ({
+    return this.transaction(() => {
+      const now = Date.now()
+      const subscriptions = this.active().map((s) => ({
         id: s.id,
         host: new URL(s.url).hostname,
         expires: new Date(s.expires).toISOString(),
-      })),
-      retained_events: this.feed.events.length,
-      cursor: String(this.end()),
-    }
+        refreshBefore: new Date(s.expires).toISOString(),
+        renewed_at: s.renewedAt ?? null,
+        expiring_soon: s.expires - now <= DAY_MS,
+      }))
+      return {
+        subscriptions,
+        warning: !subscriptions.length
+          ? 'no_active_subscription'
+          : subscriptions.some((s) => s.expiring_soon)
+            ? 'renew_within_24h'
+            : null,
+        retained_events: this.retained(),
+        cursor: String(this.end()),
+      }
+    }, false)
   }
   private async sendSigned(sub: Subscription, id: string, body: string) {
     const ts = String(Math.floor(Date.now() / 1000))
@@ -179,7 +235,9 @@ export class EventHub {
     } catch (e) {
       const reason =
         (e as Error).name === 'TimeoutError' ? 'timeout' : 'transport_error'
-      throw new EventRpcError(-32015, 'Callback verification failed', { reason })
+      throw new EventRpcError(-32015, 'Callback verification failed', {
+        reason,
+      })
     }
     if (res.status >= 300 && res.status < 400)
       throw new EventRpcError(-32015, 'Callback verification failed', {
@@ -202,7 +260,6 @@ export class EventHub {
     method: string,
     params: Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
-    this.prune()
     if (method === 'events/list') {
       return {
         events: [
@@ -256,8 +313,8 @@ export class EventHub {
       const id = createHash('sha256')
         .update(`dot\0${url}\0${EVENT_NAME}`)
         .digest('hex')
-      const existing = this.feed.subscriptions.find((s) => s.id === id)
-      if (!existing && this.feed.subscriptions.length >= MAX_SUBS)
+      const initial = this.active()
+      if (!initial.some((s) => s.id === id) && initial.length >= MAX_SUBS)
         throw new EventRpcError(-32016, 'Subscription limit reached')
       const sub: Subscription = {
         id,
@@ -267,29 +324,41 @@ export class EventHub {
         revision: randomBytes(16).toString('hex'),
       }
       const cacheKey = verifiedKey(id, secret)
-      if (!this.feed.verified[cacheKey]) {
-        await this.verify(sub)
-        this.feed.verified[cacheKey] = Date.now() + DAY_MS
-      }
-      if (existing) {
-        if (existing.url === sub.url && existing.secret === sub.secret)
-          sub.revision = existing.revision
-        if (existing.secret !== sub.secret)
-          sub.old = { secret: existing.secret, until: Date.now() + DAY_MS }
-        else if (existing.old && existing.old.until > Date.now())
-          sub.old = existing.old
-      }
-      this.feed.subscriptions = this.feed.subscriptions.filter(
-        (s) => s.id !== id,
-      )
-      this.feed.subscriptions.push(sub)
-      this.persist()
-      return {
-        id,
-        refreshBefore: new Date(sub.expires).toISOString(),
-        cursor: String(this.end()),
-        truncated: false,
-      }
+      const cached = this.db
+        .prepare('SELECT 1 FROM verified WHERE key=? AND until_ms>?')
+        .get(cacheKey, Date.now())
+      if (!cached) await this.verify(sub)
+      return this.transaction(() => {
+        const now = Date.now()
+        this.db
+          .prepare(
+            "DELETE FROM subscriptions WHERE json_extract(data,'$.expires')<=?",
+          )
+          .run(now)
+        this.db.prepare('DELETE FROM verified WHERE until_ms<=?').run(now)
+        const active = this.active()
+        const existing = active.find((s) => s.id === id)
+        if (!existing && active.length >= MAX_SUBS)
+          throw new EventRpcError(-32016, 'Subscription limit reached')
+        if (!cached)
+          this.db
+            .prepare('INSERT OR REPLACE INTO verified VALUES(?,?)')
+            .run(cacheKey, now + DAY_MS)
+        if (existing) {
+          sub.renewedAt = new Date(now).toISOString()
+          if (existing.secret !== secret)
+            sub.old = { secret: existing.secret, until: now + DAY_MS }
+          else if (existing.old && existing.old.until > now)
+            sub.old = existing.old
+        }
+        this.storeSubscription(sub)
+        return {
+          id,
+          refreshBefore: new Date(sub.expires).toISOString(),
+          cursor: String(this.end()),
+          truncated: false,
+        }
+      })
     }
     if (method === 'events/unsubscribe') {
       const id =
@@ -299,10 +368,7 @@ export class EventHub {
             ? params.subscriptionId
             : undefined
       if (!id) throw new EventRpcError(-32602, 'Invalid params')
-      this.feed.subscriptions = this.feed.subscriptions.filter(
-        (s) => s.id !== id,
-      )
-      this.persist()
+      this.db.prepare('DELETE FROM subscriptions WHERE id=?').run(id)
       return {}
     }
     if (method === 'events/poll') {
@@ -314,45 +380,46 @@ export class EventHub {
           : Number(params.cursor)
       if (!Number.isInteger(since) || since < 0)
         throw new EventRpcError(-32602, 'Invalid params')
-      const limit = Math.min(
-        Math.max(Number(params.limit ?? 20) || 20, 1),
-        50,
-      )
-      const total = this.end()
-      const start = Math.min(Math.max(since, this.feed.base), total)
-      const end = Math.min(start + limit, total)
-      return {
-        events: this.feed.events.slice(
-          start - this.feed.base,
-          end - this.feed.base,
-        ),
-        cursor: String(end),
-        hasMore: end < total,
-        truncated: since < this.feed.base,
-      }
+      const limit = Math.min(Math.max(Number(params.limit ?? 20) || 20, 1), 50)
+      return this.transaction(() => {
+        const total = this.end()
+        const base = total - this.retained()
+        const start = Math.min(Math.max(since, base), total)
+        const rows = this.db
+          .prepare(
+            'SELECT data FROM events WHERE cursor>? ORDER BY cursor LIMIT ?',
+          )
+          .all(start, Math.trunc(limit))
+        const end = start + rows.length
+        return {
+          events: rows.map((row) => JSON.parse(String(row.data))),
+          cursor: String(end),
+          hasMore: end < total,
+          truncated: since < base,
+        }
+      }, false)
     }
     throw new EventRpcError(-32601, 'Method not found')
   }
   async dispatch(task: Job): Promise<NotifyResult> {
-    this.prune()
-    const cursor = String(this.end() + 1)
-    const event: DispatchedEvent = {
-      eventId: 'evt_' + randomBytes(16).toString('hex'),
-      name: EVENT_NAME,
-      timestamp: new Date().toISOString(),
-      cursor,
-      data: { taskId: task.id, kind: task.kind },
-    }
-    this.feed.events.push(event)
-    if (this.feed.events.length > RETAIN) {
-      const drop = this.feed.events.length - RETAIN
-      this.feed.events.splice(0, drop)
-      this.feed.base += drop
-    }
-    this.persist()
-    const targets = [...this.feed.subscriptions]
-    if (!targets.length)
-      return { delivered: false, reason: 'no_subscription' }
+    const { event, targets } = this.transaction(() => {
+      const next = this.end() + 1
+      const cursor = String(next)
+      const event: DispatchedEvent = {
+        eventId: 'evt_' + randomBytes(16).toString('hex'),
+        name: EVENT_NAME,
+        timestamp: new Date().toISOString(),
+        cursor,
+        data: { taskId: task.id, kind: task.kind },
+      }
+      this.db
+        .prepare('INSERT INTO events VALUES(?,?)')
+        .run(next, JSON.stringify(event))
+      this.db.prepare('UPDATE position SET cursor=? WHERE id=1').run(next)
+      this.db.prepare('DELETE FROM events WHERE cursor<=?').run(next - RETAIN)
+      return { event, targets: this.active() }
+    })
+    if (!targets.length) return { delivered: false, reason: 'no_subscription' }
     const body = JSON.stringify({
       type: 'event',
       events: [event],
@@ -369,10 +436,11 @@ export class EventHub {
               return
             }
             if (res.status === 410) {
-              this.feed.subscriptions = this.feed.subscriptions.filter(
-                (s) => s.revision !== sub.revision,
-              )
-              this.persist()
+              this.db
+                .prepare(
+                  "DELETE FROM subscriptions WHERE id=? AND json_extract(data,'$.revision')=?",
+                )
+                .run(sub.id, sub.revision)
               return
             }
             if (

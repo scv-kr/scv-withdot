@@ -1,7 +1,27 @@
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { EventHub } from './events.js'
-import { Tasks, terminal } from './tasks.js'
+import { Tasks, terminal, wakeMetrics } from './tasks.js'
+
+export const usage = `scv-withdot [command]
+  setup | help | --help | -h
+  events status
+  task list [--state active|terminal|STATE] [--limit N]
+  task status ID | result ID | watch ID [--timeout-secs N]
+  task send ID MESSAGE | wake ID | cancel ID
+  check list --workspace PATH
+  check set --workspace PATH --name NAME [--timeout-secs N] -- COMMAND [ARG...]
+  check remove --workspace PATH --name NAME
+  rules show | set [--text TEXT | --clear-text] [--branch NAME | --clear-branch]
+인수가 없으면 stdio MCP 서버를 시작합니다.`
+
+export const setupGuide = `1. Node.js 22.13+, Git을 준비하고 Codex 또는 agy에 scv-withdot을 인수 없이 등록하세요.
+2. Quick Tunnel은 cloudflared가 필요합니다. 고정 주소는 DOT_PUBLIC_ORIGIN=https://dot.example.com 형식으로 지정하고 로컬 포트 DOT_LOCAL_PORT(기본 18788)로 연결하세요.
+3. 서버를 시작하고 ~/.scv-withdot/connection.json의 url을 Dot에 등록하세요. approvalKey는 승인 창에서만 사용하세요.
+4. Dot이 events/subscribe로 task.dispatched를 구독하고 refreshBefore 전에 갱신하도록 하세요.
+5. scv-withdot events status로 구독과 만료 경고를 확인하세요.
+6. task_create로 작업을 보내고 scv-withdot task status ID로 전달 및 get_assignment 수락 상태를 확인하세요.
+7. wake_failed이면 구독을 확인하고 task wake ID로 재시도하세요. task send를 반복하면 메시지가 중복됩니다.`
 
 function flag(args: string[], name: string): string | undefined {
   const i = args.indexOf(name)
@@ -12,15 +32,18 @@ function flag(args: string[], name: string): string | undefined {
 
 export async function runCli(dir: string, argv: string[]): Promise<number> {
   const [group, sub, ...rest] = argv
-  const events = new EventHub(join(dir, 'subscriptions.json'))
+  let hub: EventHub | undefined
+  const events = () => (hub ??= new EventHub(join(dir, 'subscriptions.json')))
   if (group === 'events') {
     if (sub === 'status') {
-      console.log(JSON.stringify(events.status(), null, 2))
+      console.log(JSON.stringify(events().status(), null, 2))
       return 0
     }
     throw Error('Usage: scv-withdot events status')
   }
-  const tasks = new Tasks(join(dir, 'tasks.sqlite'), (t) => events.dispatch(t))
+  const tasks = new Tasks(join(dir, 'tasks.sqlite'), (t) =>
+    events().dispatch(t),
+  )
   if (group === 'task') {
     if (sub === 'list') {
       const state = flag(rest, '--state')
@@ -33,13 +56,14 @@ export async function runCli(dir: string, argv: string[]): Promise<number> {
       }
       for (const t of jobs) {
         console.log(
-          `${t.id}  ${t.state.padEnd(14)}  ${t.kind.padEnd(6)}  ${t.updated_at}  ${t.workspace}`,
+          `${t.id}  ${t.state.padEnd(14)}  ${t.kind.padEnd(6)}  ${t.updated_at}  ${t.workspace}${t.stale_wake ? '  unclaimed ' + t.unclaimed_secs + 's' : ''}`,
         )
       }
       return 0
     }
     if (sub === 'status' && rest[0]) {
-      console.log(JSON.stringify(tasks.get(rest[0]), null, 2))
+      const task = tasks.get(rest[0])
+      console.log(JSON.stringify({ ...task, ...wakeMetrics(task) }, null, 2))
       return 0
     }
     if (sub === 'result' && rest[0]) {
@@ -56,22 +80,20 @@ export async function runCli(dir: string, argv: string[]): Promise<number> {
       const text = rest.slice(1).join(' ').trim()
       if (!text) throw Error('Empty message')
       const seq = tasks.message(t, 'owner', text)
-      const wake = tasks.wake(t)
-      console.log(
-        JSON.stringify({ id: t.id, seq, state: t.state, wake: wake.wake }),
-      )
-      return 0
+      const out = await tasks.wakeAndWait(t)
+      console.log(JSON.stringify({ id: t.id, seq, ...out }))
+      return out.wake.outcome === 'delivered' ? 0 : 2
     }
     if (sub === 'wake' && rest[0]) {
-      const out = tasks.wake(tasks.get(rest[0]))
+      const out = await tasks.wakeAndWait(tasks.info(rest[0]))
       console.log(
         JSON.stringify({
-          task_id: out.task_id,
-          state: out.state,
-          wake_message: out.wake_message,
+          task_id: rest[0],
+          ...out,
+          wake_message: out.wake.reason,
         }),
       )
-      return 0
+      return out.wake.outcome === 'delivered' ? 0 : 2
     }
     if (sub === 'cancel' && rest[0]) {
       const t = tasks.cancel(rest[0])

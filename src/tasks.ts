@@ -24,6 +24,22 @@ export type Job = {
   result: Record<string, unknown> | null
   seen: number
   wakeId?: string
+  wake_requested_at?: string
+  wake_delivered_at?: string
+  accepted_at?: string
+}
+export function wakeMetrics(
+  t: Pick<Job, 'state' | 'wake_delivered_at' | 'accepted_at'>,
+) {
+  if (!t.wake_delivered_at) return {}
+  const start = Date.parse(t.wake_delivered_at)
+  if (t.accepted_at) {
+    const elapsed = Date.parse(t.accepted_at) - start
+    return elapsed >= 0 ? { delivery_to_claim_ms: elapsed } : {}
+  }
+  if (t.state !== 'wake_delivered') return {}
+  const unclaimed_secs = Math.max(0, Math.floor((Date.now() - start) / 1000))
+  return { unclaimed_secs, stale_wake: unclaimed_secs >= 300 }
 }
 type FullJob = Job & { messages: Message[]; activity: string[] }
 const closed = "'completed','failed','cancelled'"
@@ -119,6 +135,9 @@ export class Tasks {
       workspace,
       created_at,
       updated_at,
+      wake_requested_at: t.wake_requested_at,
+      wake_delivered_at: t.wake_delivered_at,
+      accepted_at: t.accepted_at,
       result_head: String(result?.summary ?? '').slice(0, 300) || null,
       needs_reply: false,
     }
@@ -152,6 +171,7 @@ export class Tasks {
       .reverse()
       .map((row) => {
         const value = JSON.parse(String(row.value))
+        Object.assign(value, wakeMetrics(value))
         return summary
           ? value
           : {
@@ -206,7 +226,8 @@ export class Tasks {
   }
   updates(id: string, after = { activity: 0, messages: 0 }, limit = 32) {
     return this.transaction(() => {
-      const task = this.info(id)
+      const info = this.info(id)
+      const task = { ...info, ...wakeMetrics(info) }
       const rows = this.lines(id, after.activity)
       const lines = rows.flatMap((row, i) => {
         const text = String(row.line) + '\n'
@@ -293,30 +314,46 @@ export class Tasks {
     return this.wake(t, note)
   }
   wake(t: Job, note?: string) {
+    const { request, done } = this.startWake(t, note)
+    void done.catch((e) =>
+      console.error('Wake status update failed', e.message),
+    )
+    return request
+  }
+  async wakeAndWait(t: Job) {
+    const { done } = this.startWake(t)
+    const result = await done
+    const outcome = result.delivered ? 'delivered' : 'failed'
+    return {
+      state: this.info(t.id).state,
+      wake: { outcome, reason: result.reason },
+    }
+  }
+  private startWake(t: Job, note?: string) {
     if (terminal(t.state)) throw Error('Task closed')
-    const key = (t.wakeId = randomUUID())
-    if (t.state !== 'accepted')
-      t.state = this.notify ? 'wake_requested' : 'created'
-    this.transaction(() =>
+    const key = randomUUID()
+    this.transaction(() => {
+      if (t.wakeId) {
+        const current = this.info(t.id)
+        if (terminal(current.state)) throw Error('Task closed')
+        Object.assign(t, current)
+      }
+      t.wakeId = key
+      if (t.state !== 'accepted') {
+        t.state = this.notify ? 'wake_requested' : 'created'
+        if (this.notify) t.wake_requested_at = now()
+        delete t.wake_delivered_at
+      }
       this.record(
         t,
         this.notify ? 'wake_requested' : 'manual wake required',
         note,
-      ),
-    )
-    const finish = (event: string, detail?: string) => {
-      const current = this.info(t.id)
-      if (current.wakeId !== key || terminal(current.state)) return
-      if (current.state === 'wake_requested') current.state = event
-      this.save(current, detail ? `${event} (${detail})` : event)
-    }
-    if (this.notify)
-      this.notify(t).then(
-        (res) =>
-          finish(res.delivered ? 'wake_delivered' : 'wake_failed', res.reason),
-        (err) => finish('wake_failed', (err as Error)?.message ?? 'error'),
       )
-    return {
+    })
+    const done = this.notify
+      ? this.deliver(t, key, this.notify)
+      : Promise.resolve({ delivered: false, reason: 'manual' })
+    const request = {
       task_id: t.id,
       state: t.state,
       task: t,
@@ -329,6 +366,26 @@ export class Tasks {
         : 'No event dispatcher configured. Ask Dot to call get_assignment',
       next_step: 'task_get',
     }
+    return { request, done }
+  }
+  private async deliver(t: Job, key: string, notify: Notify) {
+    let result: NotifyResult
+    try {
+      result = await notify(t)
+    } catch {
+      result = { delivered: false, reason: 'dispatch_error' }
+    }
+    this.transaction(() => {
+      const current = this.info(t.id)
+      if (current.wakeId !== key || terminal(current.state)) return
+      const event = result.delivered ? 'wake_delivered' : 'wake_failed'
+      if (current.state === 'wake_requested') {
+        current.state = event
+        if (result.delivered) current.wake_delivered_at = now()
+      }
+      this.record(current, event + ' (' + result.reason + ')')
+    })
+    return result
   }
   message(t: Job, actor: string, text: string) {
     if (t.state !== 'accepted') throw Error('Task not accepted')
@@ -369,6 +426,7 @@ export class Tasks {
       if (!row) return { task: null }
       const t = this.full(JSON.parse(String(row.data)))
       const resumed = t.state === 'accepted'
+      if (!resumed) t.accepted_at = now()
       t.state = 'accepted'
       t.seen = t.messages.length
       this.record(t, resumed ? 'resumed' : 'accepted')

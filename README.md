@@ -17,14 +17,14 @@ agy (stdio MCP)
 
 Install Node.js 22.13+, npm, Git and either Codex or `agy` on your `PATH`. `cloudflared`는 Quick Tunnel 또는 Cloudflare Named Tunnel을 사용할 때만 필요합니다.
 
-### Install or upgrade to v0.1.1
+### Install or upgrade to v0.1.2
 
-This release adds managed Git fetch, automatic fast-forward updates and a persistent mirror. It also fixes JSON-only tool requests and tool discovery for clients using MCP `2026-07-28`.
+This release stores subscriptions and events in SQLite, waits for CLI webhook delivery and reports unclaimed tasks and subscription expiry. Stop older clients before opening the event store. Run `scv-withdot setup` or `scv-withdot --help` for offline guidance.
 
-Use the [prebuilt release](https://github.com/scv-kr/scv-withdot/releases/tag/v0.1.1) with npm 12. Choose one stdio client. The first command checks local subscription status without starting a tunnel.
+Use the [prebuilt release](https://github.com/scv-kr/scv-withdot/releases/tag/v0.1.2) with npm 12. Choose one stdio client. The first command checks local subscription status without starting a tunnel.
 
 ```sh
-pkg=https://github.com/scv-kr/scv-withdot/releases/download/v0.1.1/scv-withdot-0.1.1.tgz
+pkg=https://github.com/scv-kr/scv-withdot/releases/download/v0.1.2/scv-withdot-0.1.2.tgz
 npx --yes --allow-remote=root --package="$pkg" scv-withdot events status
 
 # Codex
@@ -116,7 +116,15 @@ agy mcp add scv-withdot node "$PWD/dist/index.js"
 | `DOT_ALLOW_SHELL` | _(꺼짐)_ | `1` 또는 `true`로 설정 시 원격 `run_command` 셸 도구 노출(기본 꺼짐) |
 
 모든 런타임 상태는 `~/.scv-withdot/`(`0700`)에 저장됩니다:
-`connection.json`, `oauth.json`, `subscriptions.json`, `tasks.sqlite` (`0600`).
+`connection.json`, `oauth.json`, `events.sqlite`, `tasks.sqlite` (`0600`).
+
+### Event storage and delivery checks
+
+Stop the previous server and CLI before upgrading. The first event operation imports `subscriptions.json` into `events.sqlite` in a single transaction. It leaves the private JSON file untouched as a rollback snapshot. Older versions cannot see later changes to subscriptions or event history. Keep both files private. The server and CLI share the latest 500 events and a single cursor.
+
+- `scv-withdot events status` reports `no_active_subscription` or `renew_within_24h` when action is needed. Check `refreshBefore` and `renewed_at` for each active subscription. A null renewal time means no renewal has been recorded since migration or initial registration. Dot must renew through `events/subscribe`. The maximum lifetime is seven days.
+- `task wake ID` and `task send ID MESSAGE` wait for delivery. Exit code 0 means at least one webhook accepted the event. Exit code 2 means delivery failed. A sent message is already stored, so retry with `task wake ID` to avoid duplicating it. MCP calls continue to queue delivery asynchronously.
+- `task status ID`, `task_get` and `task_list` show `unclaimed_secs` after delivery. At five minutes `stale_wake` becomes true. The CLI list marks these tasks as unclaimed. The first acceptance records `accepted_at` and, when delivery was confirmed first, `delivery_to_claim_ms`. Check the final task result to verify completion. These indicators do not trigger automatic retries.
 
 ### Task database upgrade
 

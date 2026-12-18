@@ -1,0 +1,218 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  mkdtempSync,
+  mkdirSync,
+  rmSync,
+  writeFileSync,
+  readdirSync,
+  statSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { spawnSync } from 'node:child_process'
+import { EventHub } from '../dist/events.js'
+import { Tasks } from '../dist/tasks.js'
+
+function scratch(t) {
+  const home = mkdtempSync(join(tmpdir(), 'dot-events-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  return home
+}
+const secret = 'whsec_' + Buffer.alloc(32, 1).toString('base64')
+const url = 'https://example.invalid/events'
+const delivery = { mode: 'webhook', url, secret }
+const subscribe = { name: 'task.dispatched', delivery }
+function cli(home, args, status = 202) {
+  const mock = `globalThis.fetch=async () => {
+    await new Promise(r=>setTimeout(r,80))
+    console.error('callback finished')
+    return new Response('',{status:${status}})
+  }`
+  return spawnSync(
+    process.execPath,
+    [
+      '--import',
+      'data:text/javascript,' + encodeURIComponent(mock),
+      'dist/index.js',
+      ...args,
+    ],
+    { encoding: 'utf8', env: { HOME: home, PATH: process.env.PATH } },
+  )
+}
+test('setup and help are offline and do not initialize state', (t) => {
+  const home = scratch(t)
+  for (const arg of ['setup', '--help', '-h', 'help']) {
+    const result = cli(home, [arg])
+    assert.equal(result.status, 0, result.stderr)
+    assert.match(result.stdout, /events status/)
+  }
+  assert.deepEqual(readdirSync(home), [])
+})
+test('CLI waits for delivery on wake and send, preserving messages on delivery failure', (t) => {
+  const home = scratch(t),
+    dir = join(home, '.scv-withdot')
+  mkdirSync(dir, { mode: 0o700 })
+  writeFileSync(
+    join(dir, 'subscriptions.json'),
+    JSON.stringify({
+      subscriptions: [
+        {
+          id: 'one',
+          url,
+          secret,
+          expires: Date.now() + 3600000,
+          revision: '1',
+        },
+      ],
+    }),
+    { mode: 0o600 },
+  )
+  const db = new Tasks(join(dir, 'tasks.sqlite'))
+  const id = db.create(home, true, 'review', 'test').task_id
+  const wake = cli(home, ['task', 'wake', id])
+  assert.equal(wake.status, 0, wake.stderr)
+  assert.match(wake.stderr, /callback finished/)
+  assert.equal(db.get(id).state, 'wake_delivered')
+  assert.equal(JSON.parse(wake.stdout).wake.outcome, 'delivered')
+  db.claim()
+  const send = cli(home, ['task', 'send', id, 'owner message'], 400)
+  assert.match(send.stderr, /callback finished/)
+  assert.notEqual(send.status, 0)
+  assert.equal(JSON.parse(send.stdout).wake.outcome, 'failed')
+  assert.equal(db.get(id).messages.length, 1)
+  assert.equal(db.get(id).state, 'accepted')
+  assert.match(db.get(id).activity.at(-1), /wake_failed/)
+})
+test('two event hubs preserve cursor order across migration, reopen and retention', async (t) => {
+  const home = scratch(t),
+    file = join(home, 'subscriptions.json')
+  writeFileSync(
+    file,
+    JSON.stringify({
+      base: 6,
+      events: [{ cursor: '7', data: { taskId: 'old' } }],
+    }),
+    { mode: 0o600 },
+  )
+  const a = new EventHub(file),
+    b = new EventHub(file)
+  await a.dispatch({ id: 'one', kind: 'review' })
+  await b.dispatch({ id: 'two', kind: 'review' })
+  const poll = await a.handleRpc('events/poll', {})
+  assert.deepEqual(
+    poll.events.map((e) => e.data.taskId),
+    ['old', 'one', 'two'],
+  )
+  assert.equal(poll.cursor, '9')
+  assert.equal(new EventHub(file).status().cursor, '9')
+  assert.equal(statSync(join(home, 'events.sqlite')).mode & 0o077, 0)
+  const mem = new EventHub()
+  for (let i = 0; i < 502; i++)
+    await mem.dispatch({ id: String(i), kind: 'review' })
+  const page = await mem.handleRpc('events/poll', { cursor: '1', limit: 1 })
+  assert.equal(page.truncated, true)
+  assert.equal(page.cursor, '3')
+  assert.equal(page.events[0].data.taskId, '2')
+  assert.equal(mem.status().retained_events, 500)
+})
+test('renewal is visible across processes and survives an in-flight 410', async (t) => {
+  const file = join(scratch(t), 'subscriptions.json')
+  const a = new EventHub(file),
+    b = new EventHub(file)
+  let finish
+  t.mock.method(globalThis, 'fetch', async (_url, opts) => {
+    const body = JSON.parse(opts.body)
+    if (body.challenge) return Response.json({ challenge: body.challenge })
+    return new Promise((resolve) => {
+      finish = resolve
+    })
+  })
+  const sub = await a.handleRpc('events/subscribe', {
+    ...subscribe,
+    ttlMs: 3600000,
+  })
+  const first = b.status().subscriptions[0]
+  assert.equal(first.expires, sub.refreshBefore)
+  assert.equal(first.expiring_soon, true)
+  assert.ok(!JSON.stringify(first).includes(secret))
+  const pending = a.dispatch({ id: 'one', kind: 'review' })
+  await b.handleRpc('events/subscribe', subscribe)
+  finish(new Response(null, { status: 410 }))
+  await pending
+  const renewed = a.status().subscriptions[0]
+  assert.ok(renewed.renewed_at)
+  assert.equal(renewed.expiring_soon, false)
+  await b.handleRpc('events/unsubscribe', { id: sub.id })
+  assert.equal(a.status().subscriptions.length, 0)
+  assert.equal(new EventHub(file).status().subscriptions.length, 0)
+})
+
+test('late delivery cannot reopen cancellation or supersede a newer wake', async (t) => {
+  const pending = []
+  const db = new Tasks(
+    ':memory:',
+    () => new Promise((resolve) => pending.push(resolve)),
+  )
+  const { task_id: id } = db.create(scratch(t), true, 'review', 'task')
+  const latest = db.wakeAndWait(db.info(id))
+  pending.shift()({ delivered: true, reason: 'older' })
+  await new Promise((r) => setImmediate(r))
+  assert.equal(db.info(id).state, 'wake_requested')
+  db.cancel(id)
+  pending.shift()({ delivered: true, reason: 'late' })
+  await latest
+  assert.equal(db.info(id).state, 'cancelled')
+  assert.match(db.get(id).activity.at(-1), /cancelled/)
+})
+
+test('unclaimed duration and first claim latency survive reload and resume', async (t) => {
+  const dir = scratch(t),
+    file = join(dir, 'tasks.sqlite')
+  const db = new Tasks(file, async () => ({ delivered: true, reason: 'ok' }))
+  const { task_id: id } = db.create(dir, true, 'review', 'task')
+  await new Promise((r) => setImmediate(r))
+  const info = db.info(id)
+  assert.equal(db.updates(id).task.stale_wake, false)
+  info.wake_delivered_at = new Date(Date.now() - 301000).toISOString()
+  db.save(info, 'elapsed')
+  const other = new Tasks(file)
+  assert.equal(other.list('active', 1, true)[0].stale_wake, true)
+  assert.ok(db.updates(id).task.unclaimed_secs >= 300)
+  const accepted = other.claim().task.accepted_at
+  assert.ok(accepted)
+  assert.equal(db.claim().task.accepted_at, accepted)
+  const after = db.updates(id).task
+  assert.equal(after.stale_wake, undefined)
+  assert.equal(
+    after.delivery_to_claim_ms,
+    Date.parse(accepted) - Date.parse(info.wake_delivered_at),
+  )
+})
+
+test('invalid legacy events roll back and corrected data can migrate', (t) => {
+  const file = join(scratch(t), 'subscriptions.json')
+  writeFileSync(file, JSON.stringify({ events: [{ cursor: '2' }] }), {
+    mode: 0o600,
+  })
+  assert.throws(() => new EventHub(file), /cursor/)
+  writeFileSync(file, JSON.stringify({ events: [{ cursor: '1' }] }))
+  assert.equal(new EventHub(file).status().cursor, '1')
+  writeFileSync(file, '{}')
+  assert.equal(new EventHub(file).status().cursor, '1')
+})
+
+test('CLI reports no subscription without reporting successful delivery', (t) => {
+  const home = scratch(t),
+    dir = join(home, '.scv-withdot')
+  mkdirSync(dir, { mode: 0o700 })
+  const db = new Tasks(join(dir, 'tasks.sqlite'))
+  const id = db.create(home, true, 'review', 'test').task_id
+  const wake = cli(home, ['task', 'wake', id])
+  assert.equal(wake.status, 2)
+  assert.equal(JSON.parse(wake.stdout).wake.reason, 'no_subscription')
+  assert.equal(db.info(id).state, 'wake_failed')
+  const status = JSON.parse(cli(home, ['events', 'status']).stdout)
+  assert.equal(status.warning, 'no_active_subscription')
+  assert.equal(status.cursor, '1')
+})

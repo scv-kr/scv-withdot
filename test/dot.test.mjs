@@ -590,3 +590,51 @@ test('git fetch refreshes origin refs in the managed project clone', async (t) =
     /managed clone/,
   )
 })
+test('HTTP security: lockRegistration, approve rate limit, and audit logs', async (t) => {
+  const logs = []
+  const app = application(
+    'https://demo.trycloudflare.com',
+    'secret-key',
+    new Tasks(':memory:'),
+    undefined,
+    { lockRegistration: true, onAudit: (line) => logs.push(line) },
+  )
+  const server = app.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => server.close())
+  const base = 'http://127.0.0.1:' + server.address().port
+
+  const reg = await fetch(base + '/register', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      redirect_uris: ['https://example.invalid/cb'],
+      token_endpoint_auth_method: 'none',
+    }),
+  })
+  assert.equal(reg.status, 400)
+  assert.ok(logs.some((l) => l.includes('register.blocked locked')))
+
+  for (let i = 0; i < 10; i++) {
+    const res = await fetch(base + '/approve', {
+      method: 'POST',
+      body: new URLSearchParams({ id: 'missing', key: 'wrong' }),
+    })
+    assert.equal(res.status, 403)
+  }
+  const limited = await fetch(base + '/approve', {
+    method: 'POST',
+    body: new URLSearchParams({ id: 'missing', key: 'wrong' }),
+  })
+  assert.equal(limited.status, 429)
+  assert.ok(logs.some((l) => l.includes('approve.rate_limited')))
+
+  const unauth = await fetch(base + '/mcp', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}',
+  })
+  assert.equal(unauth.status, 401)
+  assert.ok(logs.some((l) => l.includes('mcp.auth_failed status=401')))
+  assert.ok(!logs.some((l) => l.includes('secret-key')))
+})
