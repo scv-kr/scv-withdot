@@ -70,6 +70,17 @@ function flag(args: string[], name: string): string | undefined {
   return args[i + 1]
 }
 
+function taskNumber(args: string[], name: string) {
+  if (args.some(arg => arg.startsWith(name + '=')) || args.indexOf(name) !== args.lastIndexOf(name))
+    throw Error(`Expected a single ${name} N`)
+  const raw = flag(args, name)
+  if (raw === undefined) return undefined
+  const value = Number(raw)
+  if (!raw.trim() || !Number.isFinite(value) || value < 0)
+    throw Error(`${name} must be a finite non-negative number`)
+  return value
+}
+
 export async function runCli(dir: string, argv: string[]): Promise<number> {
   const [group, sub, ...rest] = argv
   let hub: Promise<EventHub> | undefined
@@ -97,8 +108,9 @@ export async function runCli(dir: string, argv: string[]): Promise<number> {
   if (group === 'task') {
     if (sub === 'list') {
       const state = flag(rest, '--state')
-      const limitRaw = flag(rest, '--limit')
-      const limit = limitRaw ? Number(limitRaw) : 0
+      const limit = taskNumber(rest, '--limit')
+      if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1))
+        throw Error('--limit must be a positive integer')
       const jobs = await retryBusy(() => tasks.list(state, limit, true))
       if (!jobs.length) {
         console.log('No tasks.')
@@ -155,8 +167,9 @@ export async function runCli(dir: string, argv: string[]): Promise<number> {
     }
     if (sub === 'watch' && rest[0]) {
       const id = rest[0]
-      const timeoutSecs = Number(flag(rest.slice(1), '--timeout-secs') ?? 300)
+      const timeoutSecs = taskNumber(rest.slice(1), '--timeout-secs') ?? 300
       const deadline = Date.now() + Math.max(timeoutSecs, 1) * 1000
+      if (!Number.isFinite(deadline)) throw Error('--timeout-secs is too large')
       let cursor = { activity: 0, messages: 0 }
       for (;;) {
         const {

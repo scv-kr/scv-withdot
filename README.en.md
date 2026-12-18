@@ -50,18 +50,18 @@ Subscriptions last up to seven days. If `warning` is `no_active_subscription`, a
 
 ## Updates and tool refresh
 
-On the first MCP start after all clients exit, the launcher checks the latest stable GitHub release. It verifies the SHA-256 digest of `scv-withdot-<version>.tgz` against the release asset metadata, installs it with npm scripts disabled, and checks `--help` before activation. The launcher uses the newest verified copy in `~/.scv-withdot/updates/` if it is newer than the base installation. The launcher waits up to 3 seconds for another updater to release its lock. On timeout or installation failure it keeps the previously available version. If the selected cache entry fails its startup check or import, the launcher starts the base installation. CLI commands do not initiate updates.
+On the first MCP start after all clients exit, the launcher checks the latest stable GitHub release. It verifies the SHA-256 digest of `scv-withdot-<version>.tgz` against the release asset metadata, installs it with npm scripts disabled, and checks `--help` before activation. The launcher uses the newest verified copy in `~/.scv-withdot/updates/` if it is newer than the base installation. The launcher waits up to 3 seconds for another updater to release its lock. On timeout or installation failure it keeps the previously available version. If the cached launcher fails to load before server initialization, the base installation starts. Once initialization begins, the launcher reports any startup failure without starting a second server. CLI commands do not initiate updates.
 
 Install a launcher with this feature once. Global, npx and local builds use the same cache. To pin a version or test a local build, set `SCV_AUTO_UPDATE=0` in the MCP environment as well as selecting the desired revision. This skips both the release check and cached copies.
 
 - **Follow main.** With the configuration above, npx checks the GitHub default branch when launching the server. Restart all local MCP clients to pick up changes. A running process keeps its existing code.
-- **Pin a version.** Append `#v0.1.8` or a commit SHA to the package spec. Set `SCV_AUTO_UPDATE=0` to keep the selected version.
+- **Pin a version.** Append `#v0.1.9` or a commit SHA to the package spec. Set `SCV_AUTO_UPDATE=0` to keep the selected version.
 - **Refresh tools.** If an upgrade crosses a release marked as requiring a tool refresh, the server prints a one-time notice to stderr on first startup. Reconnect the Dot connector and start a new chat. If your client hides logs, check the message and timestamp under `tool_refresh.last_notice` in `events status`. The last notice remains as history after reconnection. The first tracked startup establishes a baseline. If upgrading from v0.1.0, reconnect once to use `git fetch`.
 
-To try the prebuilt v0.1.8 package, run the following command.
+To try the prebuilt v0.1.9 package, run the following command.
 
 ```sh
-pkg=https://github.com/scv-kr/scv-withdot/releases/download/v0.1.8/scv-withdot-0.1.8.tgz
+pkg=https://github.com/scv-kr/scv-withdot/releases/download/v0.1.9/scv-withdot-0.1.9.tgz
 npx --yes --allow-remote=root --package="$pkg" scv-withdot --help
 ```
 
@@ -113,6 +113,8 @@ The default workspace is `.scv-withdot/dot`. When Dot first claims a task, it fe
 | Follow-up pages | In `task_get`, use `updates_only: true` for a task summary and updates. Set `activity_limit` to 1–500 lines and pass `next_cursor` as `after` while `more` is true. |
 | Progress | Set `compact: true` in `task_get` and pass `next_cursor` as `after` on the next request. Each page includes up to 32 messages. |
 | Delivery failure | CLI commands `task send` and `task wake` exit with code 2 on delivery failure. The message is already stored. Retry with `task wake ID` to avoid duplicates. |
+
+In the CLI, `task list --limit N` requires a positive integer. Omit the option to list all matching tasks. For `task watch ID --timeout-secs N`, use finite non-negative seconds without a unit suffix. The minimum wait is one second. Separate each option from its value with a space.
 
 Call `task_wait` with `{"task_id":"…","timeout_secs":5}` to receive the state and result directly. Direct calls wait 10 seconds by default. Values from 31 to 600 seconds are capped at 30 seconds. Leave room for polling and transport latency below your client's RPC deadline. If `timed_out` is true, the job continues. To check progress, call `task_get` with `{"id":"…","compact":true}`. Omit `updates_only` to read the full `task.result` instead of the `result_head` preview.
 

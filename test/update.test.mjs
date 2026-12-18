@@ -4,8 +4,8 @@ import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { execFileSync, execFile } from 'node:child_process'
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync, execFile, spawnSync } from 'node:child_process'
+import { cpSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { promisify } from 'node:util'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -82,3 +82,31 @@ for (const failure of ['busy lock', 'broken import', 'empty entry']) {
     assert.ok((await client.listTools()).tools.some(tool => tool.name === 'task_wait'))
   })
 }
+
+test('cached startup failure never initializes the base server a second time', t => {
+  const home = mkdtempSync(join(tmpdir(), 'scv-start-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const { name } = JSON.parse(readFileSync('package.json'))
+  const bundle = join(home, '.' + name, 'updates/1.10.0/node_modules', name)
+  mkdirSync(bundle, { recursive: true, mode: 0o700 })
+  cpSync('dist', join(bundle, 'dist'), { recursive: true })
+  cpSync('package.json', join(bundle, 'package.json'))
+  symlinkSync(resolve('node_modules'), join(bundle, 'node_modules'), 'dir')
+  const mock = join(home, 'startup.mjs')
+  writeFileSync(mock, `
+    globalThis.fetch = async () => { throw Error('offline') }
+    for (const path of ${JSON.stringify([join(bundle, 'dist/tasks.js'), resolve('dist/tasks.js')])}) {
+      const { Tasks } = await import(path)
+      Tasks.open = async () => {
+        console.error('opening task database')
+        throw Error('startup interrupted')
+      }
+    }
+  `)
+  const child = spawnSync(process.execPath, ['--import', mock, resolve('dist/index.js')], {
+    cwd: home, env: { HOME: home, SCV_AUTO_UPDATE: '1' }, encoding: 'utf8', timeout: 7000,
+  })
+  assert.equal(child.status, 1, child.stderr)
+  assert.match(child.stderr, /startup interrupted/)
+  assert.equal(child.stderr.split('\n').filter(line => line === 'opening task database').length, 1, child.stderr)
+})

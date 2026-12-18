@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { useUpdate } from './update.js'
+import { started, useUpdate } from './update.js'
 import { mkdirSync, lstatSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -35,6 +35,7 @@ if (args.length === 1 && ['setup', 'help', '--help', '-h'].includes(args[0])) {
   } else if (!(await useUpdate(dir))) await start(dir)
 }
 async function start(dir: string) {
+  ;(globalThis as Record<symbol, unknown>)[started] = true
   const events = await EventHub.open(join(dir, 'subscriptions.json'))
   const tasks = await Tasks.open(join(dir, 'tasks.sqlite'), await projectRoot(), (t, signal) =>
     events.dispatch(t, signal),

@@ -11,6 +11,7 @@ import { promisify } from 'node:util'
 const run = promisify(execFile)
 const { name, version }: { name: string; version: string } =
   createRequire(import.meta.url)('../package.json')
+export const started = Symbol.for(name + '.started')
 const stable = /^(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/
 
 function compare(a: string, b: string) {
@@ -109,6 +110,7 @@ export async function useUpdate(dir: string) {
     return true
   } catch (error) {
     process.argv[1] = original
+    if ((globalThis as Record<symbol, unknown>)[started]) throw error
     console.error(name + ' failed to load ' + selected + ', using ' + version + ':',
       String(error).split('\n')[0])
     return false

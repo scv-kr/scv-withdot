@@ -70,6 +70,16 @@ export async function retryBusy<T>(run: () => T, signal?: AbortSignal): Promise<
   }
 }
 
+function resultHead(summary: unknown) {
+  return String(summary ?? '').slice(0, 300).replace(/[\uD800-\uDBFF]$/, '') || null
+}
+
+function parseSummary(data: unknown) {
+  const value = JSON.parse(String(data))
+  value.result_head = resultHead(value.result_head)
+  return value
+}
+
 export class Tasks {
   private db: DatabaseSync
   constructor(
@@ -201,7 +211,7 @@ export class Tasks {
       wake_requested_at: t.wake_requested_at,
       wake_delivered_at: t.wake_delivered_at,
       accepted_at: t.accepted_at,
-      result_head: String(result?.summary ?? '').slice(0, 300) || null,
+      result_head: resultHead(result?.summary),
       needs_reply: false,
     }
     if (legacy) {
@@ -265,7 +275,7 @@ export class Tasks {
       )
       .reverse()
       .map((row) => {
-        const value = JSON.parse(String(row.value))
+        const value = summary ? parseSummary(row.value) : JSON.parse(String(row.value))
         Object.assign(value, this.metrics(value, queue))
         return summary
           ? value
@@ -377,7 +387,7 @@ export class Tasks {
   }
   private summary(id: string) {
     const row = this.taskRow('summary', id)
-    return JSON.parse(String(row.summary))
+    return parseSummary(row.summary)
   }
   updates(
     id: string,

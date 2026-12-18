@@ -1,9 +1,11 @@
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { spawn, execFileSync } from 'node:child_process'
+import { spawn, spawnSync, execFileSync } from 'node:child_process'
 import { once } from 'node:events'
 import {
+  chmodSync,
+  statSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -439,4 +441,95 @@ test('migration replaces legacy indexes atomically', (t) => {
   assert.equal(db.prepare('SELECT count(*) AS n FROM task_messages').get().n, 1)
   assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check, 'ok')
   db.close()
+})
+
+test('edit and write preserve existing file modes under the server umask', async t => {
+  const dir = scratch(t)
+  const tasks = new Tasks(':memory:')
+  const { task_id } = await tasks.create(dir, true, 'edit', 'modes')
+  const call = await connect(t, remote(tasks))
+  await call('get_assignment')
+  const previous = process.umask(0o077)
+  try {
+    const modes = []
+    for (const mode of [0o644, 0o755]) {
+      const path = 'script-' + mode
+      const file = join(dir, path)
+      await call('write_file', { task_id, path, content: 'one' })
+      assert.equal(statSync(file).mode & 0o777, 0o600)
+      chmodSync(file, mode)
+      await call('edit_file', { task_id, path, old: 'one', new: 'two' })
+      modes.push(statSync(file).mode & 0o777)
+      chmodSync(file, mode)
+      await call('write_file', { task_id, path, content: 'three' })
+      modes.push(statSync(file).mode & 0o777)
+    }
+    assert.deepEqual(modes, [0o644, 0o644, 0o755, 0o755])
+  } finally {
+    process.umask(previous)
+  }
+})
+
+async function taskCli(t) {
+  const home = scratch(t)
+  const dir = join(home, '.scv-withdot')
+  mkdirSync(dir, { mode: 0o700 })
+  const tasks = await Tasks.open(join(dir, 'tasks.sqlite'), home)
+  const { task_id } = await tasks.create(home, true, 'review', 'first')
+  await tasks.create(home, true, 'review', 'second')
+  const run = (...args) => spawnSync(process.execPath,
+    [join(process.cwd(), 'dist/index.js'), 'task', ...args],
+    { cwd: home, env: { HOME: home }, encoding: 'utf8', timeout: 3000 })
+  return { task_id, run }
+}
+
+test('task watch rejects invalid timeouts before waiting', async t => {
+  const { task_id, run } = await taskCli(t)
+  for (const value of ['1s', 'Infinity', '-1', '']) {
+    const out = run('watch', task_id, '--timeout-secs', value)
+    assert.equal(out.status, 1, String(out.error ?? out.stderr))
+    assert.match(out.stderr, /--timeout-secs/)
+  }
+  assert.equal(run('watch', task_id, '--timeout-secs=1s').status, 1)
+  assert.equal(run('watch', task_id, '--timeout-secs', '1').status, 4)
+})
+
+test('task list rejects invalid limits without printing the full list', async t => {
+  const { run } = await taskCli(t)
+  for (const value of ['oops', '-1', '1.5', '0', '']) {
+    const out = run('list', '--limit', value)
+    assert.equal(out.status, 1, out.stdout)
+    assert.match(out.stderr, /--limit/)
+    assert.equal(out.stdout, '')
+  }
+  assert.equal(run('list', '--limit=oops').status, 1)
+  assert.equal(run('list').stdout.trim().split('\n').length, 2)
+  assert.equal(run('list', '--limit', '1').stdout.trim().split('\n').length, 1)
+})
+
+test('result previews keep complete emoji at the truncation boundary', async t => {
+  const file = join(scratch(t), 'tasks.sqlite')
+  const tasks = new Tasks(file)
+  const db = new DatabaseSync(file)
+  t.after(() => db.close())
+  const dev = await connect(t, developer(tasks))
+  const dot = await connect(t, remote(tasks))
+  const dir = scratch(t)
+  for (const n of [298, 299]) {
+    const { task_id: id } = await tasks.create(dir, true, 'review', 'preview')
+    await dot('get_assignment')
+    const prefix = '가'.repeat(n)
+    const summary = prefix + '🎯완료'
+    await dot('submit_result', { task_id: id, summary })
+    const expected = n === 298 ? prefix + '🎯' : prefix
+    const stored = JSON.parse(db.prepare('SELECT summary FROM tasks WHERE id=?').get(id).summary)
+    assert.equal(stored.result_head, expected)
+    if (n === 299) {
+      stored.result_head = summary.slice(0, 300)
+      db.prepare('UPDATE tasks SET summary=? WHERE id=?').run(JSON.stringify(stored), id)
+    }
+    assert.equal((await dev('task_get', { id, updates_only: true })).task.result_head, expected)
+    assert.equal((await dev('task_list', { summary: true, limit: 1 })).tasks[0].result_head, expected)
+    assert.equal((await dev('task_get', { id, compact: true })).task.result.summary, summary)
+  }
 })
