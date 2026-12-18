@@ -1,155 +1,79 @@
 # scv-withdot
 
-로컬 `agy` stdio 클라이언트와 원격 **Dot**을 연결하는 독립 실행형 TypeScript MCP 서버입니다.
+**한국어** · [English](README.en.md)
 
-```text
-agy (stdio MCP)
-  └─ scv-withdot (127.0.0.1:18788)
-       ├─ HTTPS 엔드포인트 (/mcp, OAuth PKCE)     ──▶ Dot 커스텀 MCP 커넥터
-       └─ MCP Events (task.dispatched webhook)    ──▶ Dot 자동 wake 구독
-```
+Dot이 로컬 Git 프로젝트에서 검토와 수정을 수행하도록 연결하는 MCP 서버입니다. 로컬 클라이언트는 stdio로 작업을 맡기고, Dot은 MCP Events 알림을 받은 뒤 HTTPS로 작업을 가져옵니다.
 
-- `agy`가 서버 프로세스 수명을 관리합니다.
-- Dot은 Streamable HTTP(OAuth 2.0 + PKCE, JSON 응답)로 연결되며 `events/subscribe`로 `task.dispatched` 웹훅을 구독해 자동으로 깨어납니다.
-- 기본 포트가 `18788`이므로 `scv-withgemini`(`18787`)와 같은 머신에서 동시에 실행할 수 있습니다.
+## npx로 시작하기
 
-## 요구 사항 및 설치 (Linux)
-
-Install Node.js 22.13+, npm, Git and either Codex or `agy` on your `PATH`. `cloudflared`는 Quick Tunnel 또는 Cloudflare Named Tunnel을 사용할 때만 필요합니다.
-
-### Install or upgrade to v0.1.2
-
-This release stores subscriptions and events in SQLite, waits for CLI webhook delivery and reports unclaimed tasks and subscription expiry. Stop older clients before opening the event store. Run `scv-withdot setup` or `scv-withdot --help` for offline guidance.
-
-Use the [prebuilt release](https://github.com/scv-kr/scv-withdot/releases/tag/v0.1.2) with npm 12. Choose one stdio client. The first command checks local subscription status without starting a tunnel.
+Linux에서 Node.js 22.13 이상, npm, Git이 필요합니다. 아래 명령은 npm 12 기준입니다. GitHub에서 받은 소스를 설치 중에 빌드하므로 신뢰하는 저장소에만 Git 설치를 허용하세요.
 
 ```sh
-pkg=https://github.com/scv-kr/scv-withdot/releases/download/v0.1.2/scv-withdot-0.1.2.tgz
-npx --yes --allow-remote=root --package="$pkg" scv-withdot events status
-
-# Codex
-codex mcp add scv-withdot -- npx --yes --allow-remote=root --package="$pkg" scv-withdot
-
-# agy
-agy mcp add scv-withdot npx --yes --allow-remote=root --package="$pkg" scv-withdot
+npx --yes --allow-git=root github:scv-kr/scv-withdot setup
+npx --yes --allow-git=root github:scv-kr/scv-withdot --help
 ```
 
-For an existing installation, update the version in both parts of the package URL in your client configuration. If the client uses a globally installed executable, run `npm install -g --allow-remote=root "$pkg"` instead. Preserve existing environment settings, especially `DOT_LOCAL_PORT` and `DOT_PUBLIC_ORIGIN`. Restart the client and refresh Dot's tool list. Create a new managed task to use fetch.
-
-### Build from GitHub with npx
-
-The Git install builds TypeScript through `prepare`. With npm 12.2.0, the command-scoped `--allow-git=root` flag permits the direct Git dependency when npm reports `EALLOWGIT`.
-
-```sh
-npx --yes --allow-git=root github:scv-kr/scv-withdot events status
-agy mcp add scv-withdot npx --yes --allow-git=root github:scv-kr/scv-withdot
-```
-
-For reproducible installs, append `#<full-commit-sha>` to the GitHub package spec in both commands. Use a trusted revision because installation executes its build script.
-
-### Build from a local checkout
-
-```sh
-npm ci
-npm test
-agy mcp add scv-withdot node "$PWD/dist/index.js"
-```
-
-사용자당 하나의 인스턴스만 실행하세요. HTTP 서버는 기본적으로 `127.0.0.1:18788`에 바인딩됩니다(`DOT_LOCAL_PORT`로 변경 가능).
-
-## 연결 방식 선택
-
-| 방식 | 적합한 용도 | 설정 | 재시작 후 유지 |
-| --- | --- | --- | --- |
-| **방식 A: Quick Tunnel** (기본값) | 도메인 없이 빠른 초기 테스트 | 추가 설정 없음 | 아니요 — 재시작마다 URL과 OAuth 초기화 |
-| **방식 B: 고정 도메인** (권장) | 재등록 없이 일상적으로 사용 | `DOT_PUBLIC_ORIGIN` 설정 + `127.0.0.1:18788`로 HTTPS 포워딩 | 예 — URL 고정, `oauth.json`·`subscriptions.json` 영구 저장 |
-
-### 방식 B: 고정 도메인 + 영구 OAuth (권장) — Cloudflare Tunnel
-
-1. Cloudflare Named Tunnel(또는 기존 TLS 리버스 프록시)로 `https://dot.example.com` → `http://127.0.0.1:18788`을 포워딩합니다:
-   ```yaml
-   ingress:
-     - hostname: dot.example.com
-       service: http://127.0.0.1:18788
-     - service: http_status:404
-   ```
-2. `scv-withdot` MCP 서버 환경 변수에 `DOT_PUBLIC_ORIGIN=https://dot.example.com`(`/mcp` 제외)을 설정하고 `agy`를 재시작합니다.
-
-## 1단계: Dot 커스텀 커넥터 연결 및 `task.dispatched` 구독
-
-1. 서버 시작 후 `~/.scv-withdot/connection.json`에서 `url`(`.../mcp`)과 `approvalKey`를 확인합니다(`approvalKey`는 채팅에 붙여넣지 마세요).
-2. Dot 앱에서 커스텀 MCP 서버로 `url`을 추가하고 OAuth 승인 페이지에서 `approvalKey`를 입력해 승인합니다.
-3. 연결이 완료되면 Dot 채팅에 아래 안내를 전달해 `task.dispatched` 웹훅을 구독시킵니다:
-
-> 연결된 `dot-workspace` MCP 서버의 `task.dispatched` 이벤트를 `events/subscribe` (webhook)로 구독하고 만료(`refreshBefore`) 전에 갱신해 주세요.
-> 1. `task.dispatched` 이벤트를 받으면 즉시 `get_assignment`를 호출합니다.
-> 2. 반환된 `task`가 `null`이면 종료합니다.
-> 3. `task`가 있으면 `task.id`를 `task_id`로 넘겨 `task.instructions`(및 `rules`)대로 수행하고 매 응답의 `owner_updates`를 확인합니다.
-> 4. 완료 시 `submit_result`로 결과를 제출합니다.
-
-4. 구독 등록 여부는 로컬 CLI로 확인할 수 있습니다:
-   ```sh
-   scv-withdot events status
-   ```
-
-## 2단계: 작업 할당
-
-`agy`에서 `task_create`를 호출합니다:
+두 명령은 서버를 시작하거나 설정을 저장하지 않습니다. 로컬 MCP 클라이언트에 다음과 같이 등록하세요. 서버 인수에는 `setup`을 넣지 않습니다. 사용자당 서버 하나만 실행하세요.
 
 ```json
 {
-  "assistant": "dot",
-  "kind": "review",
-  "workspace": "/absolute/path/to/repository",
-  "instructions": "README를 검토하고 개선점을 요약해 주세요."
+  "mcpServers": {
+    "scv-withdot": {
+      "command": "npx",
+      "args": ["--yes", "--allow-git=root", "github:scv-kr/scv-withdot"]
+    }
+  }
 }
 ```
 
-## 설정 및 로컬 파일
+## Dot 연결하기
 
-| 환경 변수 | 기본값 | 설명 |
-| --- | --- | --- |
-| `DOT_LOCAL_PORT` | `18788` | 로컬 HTTP 서버의 `127.0.0.1` 루프백 포트 |
-| `DOT_PUBLIC_ORIGIN` | _(미설정)_ | 고정 `https://host` origin. 설정 시 Quick Tunnel을 건너뛰고 `oauth.json` 영구 저장 활성화 |
-| `DOT_LOCK_REGISTRATION` | _(꺼짐)_ | `1` 또는 `true`로 설정 시 신규 `/register` 차단(페어링 완료 후 권장) |
-| `DOT_ALLOW_CHECKS` | _(꺼짐)_ | `1` 또는 `true`로 설정 시 원격 `run_check` 도구 노출(기본 꺼짐) |
-| `DOT_ALLOW_SHELL` | _(꺼짐)_ | `1` 또는 `true`로 설정 시 원격 `run_command` 셸 도구 노출(기본 꺼짐) |
+1. 기본 Quick Tunnel을 쓰려면 `cloudflared`를 설치하세요. 재시작하면 주소가 바뀝니다. 고정 주소를 쓰려면 HTTPS 도메인을 `http://127.0.0.1:18788`로 연결하고 서버 환경 변수에 `DOT_PUBLIC_ORIGIN=https://dot.example.com`을 지정하세요. 여기에 `/mcp`는 붙이지 않습니다. 포트가 겹치면 `DOT_LOCAL_PORT`와 터널 대상 포트를 함께 바꾸세요.
+2. 로컬 클라이언트를 시작합니다. `~/.scv-withdot/connection.json`의 `url` 전체를 Dot 커넥터에 등록하세요. 이번에는 `/mcp`까지 포함합니다. OAuth 승인 화면의 콜백 호스트를 확인하고 `approvalKey`를 입력하세요. 키는 채팅에 공유하지 마세요.
+3. Dot에 아래 지시를 전달하고 구독 상태를 확인하세요.
 
-모든 런타임 상태는 `~/.scv-withdot/`(`0700`)에 저장됩니다:
-`connection.json`, `oauth.json`, `events.sqlite`, `tasks.sqlite` (`0600`).
+> MCP Events의 `task.dispatched`를 `events/subscribe` 웹훅으로 구독하고 `refreshBefore` 전에 갱신해 주세요. 이벤트가 오면 `get_assignment`를 호출하세요. 작업이 없으면 종료하고, 있으면 `task.id`를 `task_id`로 사용해 지시와 규칙을 따르세요. 매 응답에서 `owner_updates`를 확인하고 완료 후 `submit_result`로 결과를 제출하세요.
 
-### Event storage and delivery checks
+```sh
+npx --yes --allow-git=root github:scv-kr/scv-withdot events status
+```
 
-Stop the previous server and CLI before upgrading. The first event operation imports `subscriptions.json` into `events.sqlite` in a single transaction. It leaves the private JSON file untouched as a rollback snapshot. Older versions cannot see later changes to subscriptions or event history. Keep both files private. The server and CLI share the latest 500 events and a single cursor.
+구독은 최대 7일입니다. `warning`이 `no_active_subscription`이면 구독을 요청하고, `renew_within_24h`이면 만료 전에 갱신하세요. `renewed_at`은 마지막으로 확인된 갱신 시각입니다. 서버가 대신 갱신하지는 않습니다.
 
-- `scv-withdot events status` reports `no_active_subscription` or `renew_within_24h` when action is needed. Check `refreshBefore` and `renewed_at` for each active subscription. A null renewal time means no renewal has been recorded since migration or initial registration. Dot must renew through `events/subscribe`. The maximum lifetime is seven days.
-- `task wake ID` and `task send ID MESSAGE` wait for delivery. Exit code 0 means at least one webhook accepted the event. Exit code 2 means delivery failed. A sent message is already stored, so retry with `task wake ID` to avoid duplicating it. MCP calls continue to queue delivery asynchronously.
-- `task status ID`, `task_get` and `task_list` show `unclaimed_secs` after delivery. At five minutes `stale_wake` becomes true. The CLI list marks these tasks as unclaimed. The first acceptance records `accepted_at` and, when delivery was confirmed first, `delivery_to_claim_ms`. Check the final task result to verify completion. These indicators do not trigger automatic retries.
+## 업데이트와 도구 갱신
 
-### Task database upgrade
+- **최신 main 사용** 위 설정은 서버가 새로 시작될 때 npx가 GitHub 기본 브랜치에서 패키지를 확인합니다. 변경 사항을 받으려면 로컬 MCP 클라이언트를 재시작하세요. 실행 중인 서버에는 즉시 반영되지 않습니다.
+- **버전 고정** 패키지 이름 뒤에 `#v0.1.3`이나 커밋 SHA를 붙이세요. [빌드된 릴리즈](https://github.com/scv-kr/scv-withdot/releases/latest)나 전역 설치본은 직접 업데이트해야 합니다.
+- **도구 갱신** 도구 변경이 표시된 버전을 거쳐 업데이트하면 첫 서버 실행 때 stderr에 한 번 안내합니다. 안내가 보이면 Dot 커넥터를 다시 연결하고 새 대화를 시작하세요. 로그가 숨겨지면 `events status`의 `tool_refresh.last_notice`와 시각을 확인하세요. 마지막 안내는 재연결 후에도 기록으로 남습니다. 첫 실행은 비교 기준을 저장합니다. v0.1.0에서 올라온 경우에는 `git fetch`를 사용하기 전에 한 번 재연결하세요.
 
-Before upgrading, stop the server and CLI clients and back up `~/.scv-withdot/tasks.sqlite` privately. The first task database open migrates existing jobs, messages and activity in one transaction. Use matching server and CLI versions. To roll back, stop all clients and restore the pre-upgrade backup with the previous version. The backup excludes later writes.
+빌드된 v0.1.3을 바로 확인하려면 다음 명령을 사용하세요.
 
-### Efficient task reads
+```sh
+pkg=https://github.com/scv-kr/scv-withdot/releases/download/v0.1.3/scv-withdot-0.1.3.tgz
+npx --yes --allow-remote=root --package="$pkg" scv-withdot --help
+```
 
-Use `task_list` with `{"state":"active","summary":true,"limit":10}` to read the latest ten active jobs in chronological order. For `task_get`, set `compact: true` to keep metadata only under `task`. Pass the returned `next_cursor` unchanged as `after` for subsequent reads. Activity uses UTF-8 byte offsets and messages are paged in groups of up to 32. Continue while `more` is true.
+## 작업과 상태 확인
 
-## 인터페이스
+로컬 클라이언트에서 `task_create`에 다음 인수를 전달하세요.
 
-- **`agy` 도구 (stdio):** `task_create`, `task_list`, `task_get`, `task_wait`, `task_send`, `task_wake`, `task_cancel`, `session`
-- **Dot 도구 (원격 `/mcp`):** `get_assignment`, `list_dir`, `glob_files`, `search_files`, `read_files`, `git`, `write_file`, `edit_file`, `post_message`, `submit_result` (옵트인: `run_check`, `run_command`)
-- **Dot MCP Events RPC:** `server/discover`, `events/list`, `events/subscribe`, `events/unsubscribe`, `events/poll`
-- **로컬 CLI:** `task` (`list`/`status`/`result`/`send`/`wake`/`cancel`/`watch`), `check` (`set`/`list`/`remove`), `rules` (`show`/`set`), `events status`
+```json
+{"assistant":"dot","kind":"review","workspace":"/absolute/project","instructions":"최신 커밋을 검토해 주세요."}
+```
 
-### Refresh a managed Git checkout
+기본 작업 공간은 `.scv-withdot/dot`입니다. 새 작업마다 `.scv-withdot/mirror.git`을 통해 원격 변경을 가져오고, 변경 사항이 없는 복제본만 fast-forward합니다. 로컬 수정, 브랜치 분기, upstream 누락, 가져오기 실패 여부는 작업 이력에서 확인하세요. 작업 중 `git`의 `fetch`는 파일을 건드리지 않고 `origin/*`만 갱신합니다. `workspace_exact: true`는 지정한 폴더를 직접 사용하며 자동 갱신과 수동 fetch를 모두 건너뜁니다. `edit` 작업은 해당 폴더에 쓸 수 있습니다.
 
-For a project with an origin, leave `workspace_exact` unset to work in `.scv-withdot/dot`. Each new task fetches branches through the persistent bare mirror at `.scv-withdot/mirror.git`. A clean checkout can fast-forward to its upstream. Local edits, diverged history, missing upstreams and fetch failures leave the checkout in place. Check the first activity entry before reviewing a task that needs the latest commit.
+| 확인할 내용 | 방법 |
+| --- | --- |
+| 최근 진행 중인 작업 | `task_list`에 `{"state":"active","summary":true,"limit":10}` 전달 |
+| 알림과 수락 | `wake_delivered`는 웹훅 전달 성공입니다. `task_get`에서 `accepted_at`과 `delivery_to_claim_ms`를 확인하세요. 5분간 미수락이면 `stale_wake`가 참입니다. |
+| 진행 상황 | `task_get`에 `compact: true`를 지정하고 `next_cursor`를 다음 요청의 `after`로 전달하세요. 메시지는 최대 32개씩 반환됩니다. |
+| 전달 실패 | CLI의 `task send`와 `task wake`는 전달 실패 시 종료 코드 2를 반환합니다. 메시지는 이미 저장되므로 `task wake ID`로만 재시도하세요. |
 
-During an accepted task, Dot can call `git` with `{"task_id":"<id>","action":"fetch"}` to refresh `origin/*` without changing the current branch or files. The server uses the project's origin and checks the local configuration of both repositories. Use HTTPS, SSH or a local path. Fetch requires a task created as managed by this version. Tasks created with `workspace_exact: true` skip automatic refresh and cannot request a fetch.
+## 권한과 데이터
 
-## 워크스페이스 및 보안
+`DOT_LOCK_REGISTRATION=1`은 새 OAuth 등록을 막습니다. `DOT_ALLOW_CHECKS=1`은 등록된 검사를, `DOT_ALLOW_SHELL=1`은 셸 명령을 편집 작업에 허용합니다. 모두 기본값은 꺼짐입니다. 환경 변수를 바꾸면 서버를 재시작하세요. 파일 도구는 민감한 경로와 링크를 제한하지만 셸 명령을 격리하지 않습니다. 신뢰하는 프로젝트에만 실행 권한을 켜세요. 감사 로그는 stderr로 출력됩니다.
 
-- 원격 `origin`이 있는 저장소에서는 `workspace_exact: false`(기본값, `.scv-withdot/dot` 분리 체크아웃)를 권장합니다.
-- 경로 탐색(`..`), 심볼릭 링크, 하드 링크, 민감 파일(`.git`, `.env*`, `.ssh`, `.npmrc`, `.scv-withdot`, `.scv-codegraph`, `.aws`, `.gnupg`, `.netrc`, `.pypirc`, `id_rsa*`, `id_ed25519*`, `*client_secret*.json`, `*.pem`, `*.key`)을 차단합니다.
-- `/approve`는 `timingSafeEqual`과 5분당 10회 실패 제한(`429`)이 적용되며, `/register`·`/approve`·`/mcp` 인증 실패 및 도구 호출은 `[audit]` 로그로 기록됩니다.
-- Cloudflare 대시보드(**Security → WAF → Rate limiting rules**)에서 `/register`, `/approve`, `/token`에 IP당 분당 5~10회 제한을 추가하는 것을 권장합니다.
+업그레이드 전 서버와 CLI를 종료하고 `~/.scv-withdot/`을 안전하게 백업하세요. v0.1.2부터 최초 이벤트 작업에서 `subscriptions.json`을 `events.sqlite`로 한 번 가져옵니다. 기존 파일은 남지만 이후 변경은 반영되지 않습니다. 최신 이벤트 500건이 유지됩니다. 작업은 `tasks.sqlite`, 고정 주소의 OAuth 상태는 `oauth.json`에 저장됩니다. 이전 버전으로 복원하려면 모든 클라이언트를 종료하고 해당 시점의 백업을 사용하세요.
+
+로컬 개발은 `npm ci`, `npm test` 후 `node dist/index.js`로 실행합니다. 릴리즈에서 Dot 도구 갱신이 필요할 때만 `package.json`의 `dotToolsChangedIn`을 해당 버전으로 바꾸세요.

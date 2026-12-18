@@ -18,8 +18,12 @@ import {
   runExec,
 } from './workspace.js'
 
-export const version: string =
-  createRequire(import.meta.url)('../package.json').version
+export const {
+  version,
+  dotToolsChangedIn,
+}: { version: string; dotToolsChangedIn: string } = createRequire(
+  import.meta.url,
+)('../package.json')
 const str = z.string().min(1)
 const who = z.literal(assistant)
 const id = { id: str }

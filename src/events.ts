@@ -118,6 +118,9 @@ export class EventHub {
     this.db.exec('PRAGMA busy_timeout=5000')
     this.transaction(() => {
       const version = this.db.prepare('PRAGMA user_version').get()!.user_version
+      this.db.exec(`CREATE TABLE IF NOT EXISTS tool_refresh(
+        id INTEGER PRIMARY KEY CHECK(id=1), server_version TEXT NOT NULL,
+        changed_in TEXT NOT NULL, last_notice TEXT)`)
       if (version === 1) return
       if (version !== 0) throw Error('Unsupported event database version')
       this.db.exec(`
@@ -184,6 +187,37 @@ export class EventHub {
   private retained() {
     return Number(this.db.prepare('SELECT count(*) AS n FROM events').get()!.n)
   }
+  private toolRefresh() {
+    const row = this.db.prepare('SELECT * FROM tool_refresh WHERE id=1').get()
+    return {
+      server_version: row ? String(row.server_version) : null,
+      changed_in: row ? String(row.changed_in) : null,
+      last_notice: row?.last_notice
+        ? JSON.parse(String(row.last_notice))
+        : null,
+    }
+  }
+  serverStarted(version: string, changedIn: string): string | null {
+    return this.transaction(() => {
+      const previous = this.toolRefresh()
+      if (
+        previous.server_version === version &&
+        previous.changed_in === changedIn
+      )
+        return null
+      const message =
+        previous.changed_in && previous.changed_in !== changedIn
+          ? `[scv-withdot ${previous.server_version} → ${version}] 도구 목록이 변경되었습니다. Dot 커넥터를 재연결하고 새 대화를 시작하세요. Refresh the Dot connector and start a new chat.`
+          : null
+      const last = message
+        ? { message, at: new Date().toISOString() }
+        : previous.last_notice
+      this.db
+        .prepare('INSERT OR REPLACE INTO tool_refresh VALUES(1,?,?,?)')
+        .run(version, changedIn, last ? JSON.stringify(last) : null)
+      return message
+    })
+  }
   status() {
     return this.transaction(() => {
       const now = Date.now()
@@ -202,6 +236,7 @@ export class EventHub {
           : subscriptions.some((s) => s.expiring_soon)
             ? 'renew_within_24h'
             : null,
+        tool_refresh: this.toolRefresh(),
         retained_events: this.retained(),
         cursor: String(this.end()),
       }

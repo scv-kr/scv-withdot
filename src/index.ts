@@ -13,7 +13,7 @@ import {
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { runCli, setupGuide, usage } from './cli.js'
 import { EventHub } from './events.js'
-import { developer } from './mcp.js'
+import { developer, version, dotToolsChangedIn } from './mcp.js'
 import { Tasks } from './tasks.js'
 import { quickTunnel } from './tunnel.js'
 import { application, nonce, publicOrigin } from './http.js'
@@ -103,6 +103,8 @@ async function start(dir: string) {
     )
     renameSync(tmp, config)
     ready = true
+    const notice = events.serverStarted(version, dotToolsChangedIn)
+    if (notice) console.error(notice)
     console.error('Dot MCP connection details in ' + config)
   } catch (e) {
     stop(e as Error)

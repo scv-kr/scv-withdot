@@ -216,3 +216,25 @@ test('CLI reports no subscription without reporting successful delivery', (t) =>
   assert.equal(status.warning, 'no_active_subscription')
   assert.equal(status.cursor, '1')
 })
+
+test('tool refresh notice is emitted once per changed revision and persists in CLI status', (t) => {
+  const home = scratch(t),
+    dir = join(home, '.scv-withdot')
+  mkdirSync(dir, { mode: 0o700 })
+  const open = () => new EventHub(join(dir, 'subscriptions.json'))
+  const status = () =>
+    JSON.parse(cli(home, ['events', 'status']).stdout).tool_refresh
+  assert.equal(status().server_version, null)
+  assert.equal(open().serverStarted('0.1.3', '0.1.1'), null)
+  assert.equal(open().serverStarted('0.1.4', '0.1.1'), null)
+  assert.equal(status().last_notice, null)
+  const notice = open().serverStarted('0.1.7', '0.1.6')
+  assert.match(notice, /0\.1\.4.*0\.1\.7/)
+  assert.match(notice, /재연결/)
+  assert.equal(open().serverStarted('0.1.7', '0.1.6'), null)
+  assert.equal(status().last_notice.message, notice)
+  assert.equal(status().server_version, '0.1.7')
+  assert.equal(open().serverStarted('0.1.8', '0.1.6'), null)
+  assert.equal(status().last_notice.message, notice)
+  assert.ok(open().serverStarted('0.1.9', '0.1.9'))
+})
