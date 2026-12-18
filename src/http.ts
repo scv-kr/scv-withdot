@@ -1,6 +1,7 @@
 import express from 'express'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { lstatSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import { mcpAuthRouter } from '@modelcontextprotocol/sdk/server/auth/router.js'
 import { requireBearerAuth } from '@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js'
@@ -14,7 +15,7 @@ import type {
 } from '@modelcontextprotocol/sdk/server/auth/provider.js'
 import type { OAuthClientInformationFull } from '@modelcontextprotocol/sdk/shared/auth.js'
 import { EventHub, EventRpcError } from './events.js'
-import { remote } from './mcp.js'
+import { remote, version as serverVersion } from './mcp.js'
 import type { Tasks } from './tasks.js'
 
 const SUPPORTED_VERSIONS = [
@@ -304,6 +305,13 @@ export function application(
       const params = (
         body?.params && typeof body.params === 'object' ? body.params : {}
       ) as Record<string, unknown>
+      const meta = params._meta as Record<string, unknown> | undefined
+      const version =
+        req.get('mcp-protocol-version') ??
+        meta?.['io.modelcontextprotocol/protocolVersion'] ??
+        params.protocolVersion
+      const modern = version === '2026-07-28'
+      const complete = modern ? { resultType: 'complete' } : {}
       const tool =
         method === 'tools/call' && typeof params.name === 'string'
           ? ` tool=${params.name}`
@@ -316,7 +324,7 @@ export function application(
           result: {
             supportedVersions: SUPPORTED_VERSIONS,
             capabilities: { tools: {}, events: {} },
-            serverInfo: { name: 'dot-workspace', version: '0.1.0' },
+            serverInfo: { name: 'dot-workspace', version: serverVersion },
             instructions: DOT_INSTRUCTIONS,
             resultType: 'complete',
           },
@@ -333,9 +341,10 @@ export function application(
           jsonrpc: '2.0',
           id: body?.id ?? null,
           result: {
+            ...complete,
             protocolVersion: reqVer,
             capabilities: { tools: {}, events: {} },
-            serverInfo: { name: 'dot-workspace', version: '0.1.0' },
+            serverInfo: { name: 'dot-workspace', version: serverVersion },
             instructions: DOT_INSTRUCTIONS,
           },
         })
@@ -349,7 +358,11 @@ export function application(
       ) {
         try {
           const result = await events.handleRpc(method, params)
-          res.json({ jsonrpc: '2.0', id: body?.id ?? null, result })
+          res.json({
+            jsonrpc: '2.0',
+            id: body?.id ?? null,
+            result: { ...result, ...complete },
+          })
         } catch (e) {
           const err =
             e instanceof EventRpcError
@@ -367,15 +380,41 @@ export function application(
         }
         return
       }
-      const transport = new StreamableHTTPServerTransport({
-        sessionIdGenerator: undefined,
-        enableJsonResponse: true,
-      })
       const server = remote(tasks, {
         allowShell: options.allowShell,
         allowChecks: options.allowChecks,
       })
       res.on('close', () => void server.close())
+      const config = { sessionIdGenerator: undefined, enableJsonResponse: true }
+      if (
+        (method === 'tools/list' || method === 'tools/call') &&
+        (modern || !req.get('accept')?.includes('text/event-stream')) &&
+        req.accepts('application/json') &&
+        req.is('application/json') &&
+        (version === undefined ||
+          (typeof version === 'string' && SUPPORTED_VERSIONS.includes(version)))
+      ) {
+        const transport = new WebStandardStreamableHTTPServerTransport(config)
+        await server.connect(transport)
+        const request = new Request(resource, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            accept: 'application/json, text/event-stream',
+          },
+        })
+        const response = await transport.handleRequest(request, {
+          authInfo: req.auth,
+          parsedBody: req.body,
+        })
+        res.status(response.status)
+        if (response.status === 202) return res.end()
+        const reply = await response.json()
+        if (reply.result) Object.assign(reply.result, complete)
+        res.json(reply)
+        return
+      }
+      const transport = new StreamableHTTPServerTransport(config)
       await server.connect(transport)
       await transport.handleRequest(req, res, req.body)
     },

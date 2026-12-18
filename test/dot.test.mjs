@@ -9,6 +9,8 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from 'node:fs'
@@ -169,7 +171,7 @@ test('OAuth PKCE, MCP events subscribe/verify/dispatch/poll/unsubscribe, and sec
     })
   ).json()
 
-  const rpc = async (method, params = {}) =>
+  const rpc = async (method, params = {}, headers = {}) =>
     (
       await fetch(base + '/mcp', {
         method: 'POST',
@@ -177,6 +179,7 @@ test('OAuth PKCE, MCP events subscribe/verify/dispatch/poll/unsubscribe, and sec
           authorization: 'Bearer ' + token.access_token,
           'content-type': 'application/json',
           accept: 'application/json, text/event-stream',
+          ...headers,
         },
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
       })
@@ -185,8 +188,44 @@ test('OAuth PKCE, MCP events subscribe/verify/dispatch/poll/unsubscribe, and sec
   // server/discover & initialize advertise capabilities.events
   const disc = await rpc('server/discover')
   assert.ok(disc.result.capabilities.events)
+  assert.equal(
+    disc.result.serverInfo.version,
+    JSON.parse(
+      readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
+    ).version,
+  )
   const init = await rpc('initialize', { protocolVersion: '2025-06-18' })
   assert.ok(init.result.capabilities.events)
+
+  const version = '2026-07-28'
+  const modern = { 'mcp-protocol-version': version, accept: 'application/json' }
+  const tools = await rpc('tools/list', {}, modern)
+  assert.ok(tools.result, JSON.stringify(tools.error))
+  assert.equal(tools.result.resultType, 'complete')
+  assert.ok(tools.result.tools.some((t) => t.name === 'get_assignment'))
+  assert.equal(tools.result.tools.length, 10)
+  const dual = await rpc('tools/list', {}, { 'mcp-protocol-version': version })
+  assert.equal(dual.result.resultType, 'complete')
+  const call = await rpc(
+    'tools/call',
+    { name: 'get_assignment', arguments: {} },
+    modern,
+  )
+  assert.equal(call.result.resultType, 'complete')
+  assert.equal(call.result.structuredContent.task, null)
+  const meta = { _meta: { 'io.modelcontextprotocol/protocolVersion': version } }
+  assert.equal((await rpc('tools/list', meta)).result.resultType, 'complete')
+  assert.equal(
+    (await rpc('events/list', {}, modern)).result.resultType,
+    'complete',
+  )
+  assert.equal((await rpc('tools/list')).result.resultType, undefined)
+  assert.ok(
+    (await rpc('tools/list', {}, { accept: 'application/json' })).result,
+  )
+  assert.ok(
+    (await rpc('tools/list', {}, { 'mcp-protocol-version': 'invalid' })).error,
+  )
 
   // events/list
   const listed = await rpc('events/list')
@@ -371,4 +410,183 @@ test('an interrupted migration preserves legacy rows and schema', (t) => {
     data,
   )
   db.close()
+})
+
+test('git fetch refreshes origin refs in the managed project clone', async (t) => {
+  const root = scratch(t)
+  const run = (cwd, ...args) =>
+    execFileSync('git', args, { cwd, stdio: 'pipe', encoding: 'utf8' }).trim()
+  const id = ['-c', 'user.name=test', '-c', 'user.email=test@example.invalid']
+  const origin = join(root, 'origin.git')
+  const project = join(root, 'project')
+  run(root, 'init', '-q', '--bare', '-b', 'main', origin)
+  run(root, 'clone', '-q', origin, project)
+  writeFileSync(join(project, 'README.md'), 'v1\n')
+  run(project, 'add', 'README.md')
+  run(project, ...id, 'commit', '-qm', 'v1')
+  run(project, 'push', '-q', 'origin', 'main')
+
+  const tasks = new Tasks(join(root, 'tasks.sqlite'))
+  const dev = await connect(t, developer(tasks))
+  const agent = await connect(t, remote(tasks))
+  const created = await dev.call('task_create', {
+    assistant: 'dot',
+    kind: 'review',
+    workspace: project,
+    instructions: 'review latest',
+  })
+  const clone = join(project, '.scv-withdot', 'dot')
+  assert.equal(created.task.workspace, clone)
+  assert.equal((await agent.call('get_assignment')).task.id, created.task_id)
+
+  writeFileSync(join(project, 'README.md'), 'v2\n')
+  run(project, ...id, 'commit', '-qam', 'v2')
+  run(project, 'push', '-q', 'origin', 'main')
+  const v2 = run(project, 'rev-parse', 'HEAD')
+
+  await agent.call('git', { task_id: created.task_id, action: 'fetch' })
+  assert.equal(run(clone, 'rev-parse', 'refs/remotes/origin/main'), v2)
+  assert.notEqual(run(clone, 'rev-parse', 'HEAD'), v2)
+  const status = await agent.call('git', {
+    task_id: created.task_id,
+    action: 'status',
+  })
+  assert.match(status.output, /behind 1/)
+
+  const elsewhere = join(root, 'elsewhere.git')
+  run(root, 'init', '-q', '--bare', '-b', 'main', elsewhere)
+  run(clone, 'config', '--local', `url.${elsewhere}.insteadOf`, origin)
+  await assert.rejects(
+    agent.call('git', { task_id: created.task_id, action: 'fetch' }),
+    /Untrusted clone config: url\./,
+  )
+  run(clone, 'config', '--local', '--unset', `url.${elsewhere}.insteadOf`)
+  run(clone, 'config', '--local', 'core.sshCommand', 'touch pwned')
+  await assert.rejects(
+    agent.call('git', { task_id: created.task_id, action: 'fetch' }),
+    /Untrusted clone config: core\.sshcommand/,
+  )
+  await assert.rejects(
+    agent.call('git', { task_id: created.task_id, action: 'status' }),
+    /Untrusted clone config: core\.sshcommand/,
+  )
+  run(clone, 'config', '--local', '--unset', 'core.sshCommand')
+  const again = await agent.call('git', {
+    task_id: created.task_id,
+    action: 'fetch',
+  })
+  assert.doesNotMatch(again.output, /new branch/)
+  assert.deepEqual(readdirSync(join(project, '.scv-withdot')).sort(), [
+    '.gitignore',
+    'dot',
+    'mirror.git',
+  ])
+  run(
+    join(project, '.scv-withdot', 'mirror.git'),
+    'config',
+    'core.sshCommand',
+    'touch pwned',
+  )
+  await assert.rejects(
+    agent.call('git', { task_id: created.task_id, action: 'fetch' }),
+    /Untrusted mirror config: core\.sshcommand/,
+  )
+  run(
+    join(project, '.scv-withdot', 'mirror.git'),
+    'config',
+    '--unset',
+    'core.sshCommand',
+  )
+
+  run(clone, 'remote', 'set-url', 'origin', elsewhere)
+  await assert.rejects(
+    agent.call('git', { task_id: created.task_id, action: 'fetch' }),
+    /origin mismatch/,
+  )
+  run(clone, 'remote', 'set-url', 'origin', origin)
+  await agent.call('submit_result', { task_id: created.task_id, summary: 'ok' })
+
+  writeFileSync(join(project, 'README.md'), 'v3\n')
+  run(project, ...id, 'commit', '-qam', 'v3')
+  run(project, 'push', '-q', 'origin', 'main')
+  const v3 = run(project, 'rev-parse', 'HEAD')
+  const next = await dev.call('task_create', {
+    assistant: 'dot',
+    kind: 'edit',
+    workspace: project,
+    instructions: 'next',
+  })
+  assert.equal(run(clone, 'rev-parse', 'HEAD'), v3)
+  assert.deepEqual(tasks.get(next.task_id).activity, next.task.activity)
+  assert.ok(next.task.activity.some((l) => l.includes('clone updated')))
+  await agent.call('get_assignment')
+  await agent.call('write_file', {
+    task_id: next.task_id,
+    path: 'README.md',
+    content: 'local edit\n',
+  })
+  await agent.call('submit_result', { task_id: next.task_id, summary: 'ok' })
+
+  writeFileSync(join(project, 'README.md'), 'v4\n')
+  run(project, ...id, 'commit', '-qam', 'v4')
+  run(project, 'push', '-q', 'origin', 'main')
+  const kept = await dev.call('task_create', {
+    assistant: 'dot',
+    kind: 'review',
+    workspace: project,
+    instructions: 'kept',
+  })
+  assert.equal(run(clone, 'rev-parse', 'HEAD'), v3)
+  assert.equal(readFileSync(join(clone, 'README.md'), 'utf8'), 'local edit\n')
+  assert.ok(kept.task.activity.some((l) => l.includes('local changes')))
+  await agent.call('get_assignment')
+  await agent.call('submit_result', { task_id: kept.task_id, summary: 'ok' })
+
+  run(clone, ...id, 'commit', '-qam', 'local')
+  const localHead = run(clone, 'rev-parse', 'HEAD')
+  const review = {
+    assistant: 'dot',
+    kind: 'review',
+    workspace: project,
+    instructions: 'review',
+  }
+  const diverged = await dev.call('task_create', review)
+  assert.equal(run(clone, 'rev-parse', 'HEAD'), localHead)
+  assert.match(diverged.task.activity[0], /not a fast-forward/)
+  await dev.call('task_cancel', { id: diverged.task_id })
+
+  run(clone, 'branch', '--unset-upstream')
+  const detached = await dev.call('task_create', review)
+  assert.match(detached.task.activity[0], /no upstream/)
+  await dev.call('task_cancel', { id: detached.task_id })
+
+  renameSync(origin, origin + '.offline')
+  const offline = await dev.call('task_create', review)
+  assert.match(offline.task.activity[0], /clone not updated/)
+  assert.equal(run(clone, 'rev-parse', 'HEAD'), localHead)
+  await dev.call('task_cancel', { id: offline.task_id })
+
+  const exact = await dev.call('task_create', {
+    assistant: 'dot',
+    kind: 'review',
+    workspace: project,
+    workspace_exact: true,
+    instructions: 'exact',
+  })
+  await agent.call('get_assignment')
+  await assert.rejects(
+    agent.call('git', { task_id: exact.task_id, action: 'fetch' }),
+    /managed clone/,
+  )
+  await agent.call('submit_result', { task_id: exact.task_id, summary: 'ok' })
+  const direct = await dev.call('task_create', {
+    ...review,
+    workspace: clone,
+    workspace_exact: true,
+  })
+  await agent.call('get_assignment')
+  await assert.rejects(
+    agent.call('git', { task_id: direct.task_id, action: 'fetch' }),
+    /managed clone/,
+  )
 })

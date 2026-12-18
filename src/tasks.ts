@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { realpathSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { workspace } from './workspace.js'
+import { syncClone, workspace } from './workspace.js'
 
 const now = () => new Date().toISOString()
 export const terminal = (state: string) =>
@@ -14,6 +14,7 @@ export type Job = {
   assistant: string
   kind: string
   workspace: string
+  managed?: boolean
   instructions: string
   session: boolean
   state: string
@@ -246,11 +247,16 @@ export class Tasks {
       .prepare('INSERT INTO task_messages VALUES(?,?,?)')
       .run(id, m.seq, JSON.stringify(m))
   }
-  private record(t: Job, event: string) {
+  private record(t: Job, event: string, note?: string) {
     t.updated_at = now()
     const line = t.updated_at + ' ' + event
     const { messages, activity, ...data }: Job & Partial<FullJob> = t
     this.write(data)
+    if (note) {
+      const initial = t.created_at + ' ' + note
+      this.append(t.id, initial)
+      activity?.push(initial)
+    }
     this.append(t.id, line)
     activity?.push(line)
     return t
@@ -265,10 +271,13 @@ export class Tasks {
     instructions: string,
     session = false,
   ) {
+    const dir = workspace(path, exact)
+    const note = exact ? undefined : syncClone(dir)
     const t: FullJob = {
       id: randomUUID(),
       assistant,
-      workspace: workspace(path, exact),
+      workspace: dir,
+      ...(!exact && { managed: true }),
       kind,
       instructions,
       session,
@@ -281,14 +290,20 @@ export class Tasks {
       activity: [],
       seen: 0,
     }
-    return this.wake(t)
+    return this.wake(t, note)
   }
-  wake(t: Job) {
+  wake(t: Job, note?: string) {
     if (terminal(t.state)) throw Error('Task closed')
     const key = (t.wakeId = randomUUID())
     if (t.state !== 'accepted')
       t.state = this.notify ? 'wake_requested' : 'created'
-    this.save(t, this.notify ? 'wake_requested' : 'manual wake required')
+    this.transaction(() =>
+      this.record(
+        t,
+        this.notify ? 'wake_requested' : 'manual wake required',
+        note,
+      ),
+    )
     const finish = (event: string, detail?: string) => {
       const current = this.info(t.id)
       if (current.wakeId !== key || terminal(current.state)) return

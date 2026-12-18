@@ -15,11 +15,30 @@ agy (stdio MCP)
 
 ## 요구 사항 및 설치 (Linux)
 
-Node.js 22.13+, npm, Git, `agy`가 `PATH`에 있어야 합니다. `cloudflared`는 Quick Tunnel 또는 Cloudflare Named Tunnel을 사용할 때만 필요합니다.
+Install Node.js 22.13+, npm, Git and either Codex or `agy` on your `PATH`. `cloudflared`는 Quick Tunnel 또는 Cloudflare Named Tunnel을 사용할 때만 필요합니다.
 
-### Run from GitHub with npx
+### Install or upgrade to v0.2.0
 
-Once the repository is public, run the CLI smoke check and register the stdio server. The Git install builds TypeScript through `prepare`. With npm 12.2.0, the command-scoped `--allow-git=root` flag permits the direct Git dependency when npm reports `EALLOWGIT`.
+This release adds managed Git fetch, automatic fast-forward updates and a persistent mirror. It also fixes JSON-only tool requests and tool discovery for clients using MCP `2026-07-28`.
+
+Use the [prebuilt release](https://github.com/scv-kr/scv-withdot/releases/tag/v0.2.0) with npm 12. Choose one stdio client. The first command checks local subscription status without starting a tunnel.
+
+```sh
+pkg=https://github.com/scv-kr/scv-withdot/releases/download/v0.2.0/scv-withdot-0.2.0.tgz
+npx --yes --allow-remote=root --package="$pkg" scv-withdot events status
+
+# Codex
+codex mcp add scv-withdot -- npx --yes --allow-remote=root --package="$pkg" scv-withdot
+
+# agy
+agy mcp add scv-withdot npx --yes --allow-remote=root --package="$pkg" scv-withdot
+```
+
+For an existing installation, update the version in both parts of the package URL in your client configuration. If the client uses a globally installed executable, run `npm install -g --allow-remote=root "$pkg"` instead. Preserve existing environment settings, especially `DOT_LOCAL_PORT` and `DOT_PUBLIC_ORIGIN`. Restart the client and refresh Dot's tool list. Create a new managed task to use fetch.
+
+### Build from GitHub with npx
+
+The Git install builds TypeScript through `prepare`. With npm 12.2.0, the command-scoped `--allow-git=root` flag permits the direct Git dependency when npm reports `EALLOWGIT`.
 
 ```sh
 npx --yes --allow-git=root github:scv-kr/scv-withdot events status
@@ -113,6 +132,12 @@ Use `task_list` with `{"state":"active","summary":true,"limit":10}` to read the 
 - **Dot 도구 (원격 `/mcp`):** `get_assignment`, `list_dir`, `glob_files`, `search_files`, `read_files`, `git`, `write_file`, `edit_file`, `post_message`, `submit_result` (옵트인: `run_check`, `run_command`)
 - **Dot MCP Events RPC:** `server/discover`, `events/list`, `events/subscribe`, `events/unsubscribe`, `events/poll`
 - **로컬 CLI:** `task` (`list`/`status`/`result`/`send`/`wake`/`cancel`/`watch`), `check` (`set`/`list`/`remove`), `rules` (`show`/`set`), `events status`
+
+### Refresh a managed Git checkout
+
+For a project with an origin, leave `workspace_exact` unset to work in `.scv-withdot/dot`. Each new task fetches branches through the persistent bare mirror at `.scv-withdot/mirror.git`. A clean checkout can fast-forward to its upstream. Local edits, diverged history, missing upstreams and fetch failures leave the checkout in place. Check the first activity entry before reviewing a task that needs the latest commit.
+
+During an accepted task, Dot can call `git` with `{"task_id":"<id>","action":"fetch"}` to refresh `origin/*` without changing the current branch or files. The server uses the project's origin and checks the local configuration of both repositories. Use HTTPS, SSH or a local path. Fetch requires a task created as managed by this version. Tasks created with `workspace_exact: true` skip automatic refresh and cannot request a fetch.
 
 ## 워크스페이스 및 보안
 

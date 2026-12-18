@@ -1,3 +1,4 @@
+import { createRequire } from 'node:module'
 import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js'
 import { readFileSync } from 'node:fs'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -12,10 +13,13 @@ import {
   globFiles,
   searchFiles,
   gitInfo,
+  gitFetch,
   currentBranch,
   runExec,
 } from './workspace.js'
 
+export const version: string =
+  createRequire(import.meta.url)('../package.json').version
 const str = z.string().min(1)
 const who = z.literal(assistant)
 const id = { id: str }
@@ -43,7 +47,7 @@ function tool<S extends z.ZodRawShape>(
 
 export function developer(tasks: Tasks) {
   const server = new McpServer(
-    { name: 'scv-withdot', version: '0.1.0' },
+    { name: 'scv-withdot', version },
     {
       capabilities: {
         tasks: { list: {}, cancel: {}, requests: { tools: { call: {} } } },
@@ -276,7 +280,7 @@ export function remote(
   tasks: Tasks,
   options: { allowShell?: boolean; allowChecks?: boolean } = {},
 ) {
-  const server = new McpServer({ name: 'dot-workspace', version: '0.1.0' })
+  const server = new McpServer({ name: 'dot-workspace', version })
   tool(
     server,
     'get_assignment',
@@ -353,19 +357,25 @@ export function remote(
   )
   claimed(
     'git',
-    'Inspect workspace git status, diff, or log (read-only).',
+    'Inspect workspace git status, diff, or log. In a managed clone, fetch updates origin/* from the project origin without touching the working tree.',
     {
-      action: z.enum(['status', 'diff', 'log']),
+      action: z.enum(['status', 'diff', 'log', 'fetch']),
       path: str.optional(),
       staged: z.boolean().optional(),
       limit: count.min(1).max(50).optional(),
     },
-    (t, a) =>
-      gitInfo(t.workspace, a.action, {
-        path: a.path,
-        staged: a.staged,
-        limit: a.limit,
-      }),
+    (t, a) => {
+      if (a.action !== 'fetch')
+        return gitInfo(t.workspace, a.action, {
+          path: a.path,
+          staged: a.staged,
+          limit: a.limit,
+        })
+      if (!t.managed) throw Error('Fetch needs a managed clone')
+      const out = gitFetch(t.workspace)
+      tasks.save(t, 'git fetch')
+      return out
+    },
   )
   if (options.allowChecks) {
     claimed(

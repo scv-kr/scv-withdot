@@ -9,6 +9,7 @@ import {
   renameSync,
   writeFileSync,
   mkdtempSync,
+  rmSync,
 } from 'node:fs'
 import { join, resolve, dirname, basename, relative } from 'node:path'
 import { homedir } from 'node:os'
@@ -26,18 +27,60 @@ export function workspace(path: string, exact: boolean) {
   )
     throw Error('Select a project directory')
   if (exact) return cwd
-  const git = (...args: string[]) =>
-    execFileSync('git', args, {
-      cwd,
-      encoding: 'utf8',
-      timeout: 120000,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
-      stdio: 'pipe',
-    }).trim()
-  const root = git('rev-parse', '--show-toplevel')
+  const { root, source } = projectOrigin(cwd)
+  const parent = join(root, '.scv-withdot')
+  if (!existsSync(parent)) mkdirSync(parent)
+  if (!lstatSync(parent).isDirectory()) throw Error('Invalid checkout parent')
+  if (!existsSync(join(parent, '.gitignore')))
+    writeFileSync(join(parent, '.gitignore'), '*\n', { flag: 'wx' })
+  const target = safePath(parent, 'dot')
+  if (!existsSync(target)) {
+    const tmp = mkdtempSync(join(parent, 'checkout-'))
+    try {
+      gitText(cwd, [...FETCH_CONFIG, 'clone', '--no-local', '--', source, tmp])
+      renameSync(tmp, target)
+    } catch (e) {
+      rmSync(tmp, { recursive: true, force: true })
+      throw Error(`git clone failed for ${source}: ${gitReason(e)}`)
+    }
+  }
+  checkCheckout(target, source)
+  return target
+}
+
+function gitReason(e: unknown) {
+  const err = e as { stderr?: string | Buffer; message?: string }
+  const text = String(err.stderr ?? '').trim() || String(err.message ?? e)
+  return text.split('\n')[0]
+}
+
+function gitText(cwd: string, args: string[]) {
+  return execFileSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    timeout: 120000,
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+    stdio: 'pipe',
+  }).trim()
+}
+
+function projectOrigin(project: string) {
+  let root: string
+  try {
+    root = gitText(project, ['rev-parse', '--show-toplevel'])
+  } catch {
+    throw Error('Not a Git working tree: ' + project)
+  }
   if (root === homedir() || root === '/')
     throw Error('Select a project repository')
-  const origin = git('remote', 'get-url', 'origin')
+  let origin: string
+  try {
+    origin = gitText(project, ['remote', 'get-url', 'origin'])
+  } catch {
+    throw Error(
+      `No origin remote for project ${root}; set workspace_exact to use the directory as is`,
+    )
+  }
   if (
     !origin ||
     origin.startsWith('-') ||
@@ -48,22 +91,154 @@ export function workspace(path: string, exact: boolean) {
   const source = /^(https?:\/\/|ssh:\/\/|git@)/.test(origin)
     ? origin
     : resolve(root, origin)
-  const parent = join(root, '.scv-withdot')
-  if (!existsSync(parent)) mkdirSync(parent)
-  if (!lstatSync(parent).isDirectory()) throw Error('Invalid checkout parent')
-  if (!existsSync(join(parent, '.gitignore')))
-    writeFileSync(join(parent, '.gitignore'), '*\n', { flag: 'wx' })
-  const target = safePath(parent, 'dot')
-  if (!existsSync(target)) {
-    const tmp = mkdtempSync(join(parent, 'checkout-'))
-    git('clone', '--no-local', '--', source, tmp)
-    renameSync(tmp, target)
-  }
-  if (git('-C', target, 'remote', 'get-url', 'origin') !== source)
-    throw Error('Checkout origin mismatch')
-  if (!lstatSync(join(target, '.git')).isDirectory())
+  return { root, source }
+}
+
+const CLONE_CONFIG =
+  /^(core\.(repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode|symlinks)|remote\.origin\.(url|fetch)|branch\.[^\s]+\.(remote|merge)|user\.(name|email))$/
+
+const FETCH_CONFIG = [
+  'protocol.allow=never',
+  'protocol.file.allow=always',
+  'protocol.https.allow=always',
+  'protocol.ssh.allow=always',
+  'core.fsmonitor=false',
+  'core.hooksPath=/dev/null',
+  'core.alternateRefsCommand=',
+  'gc.auto=0',
+  'maintenance.auto=false',
+  'fetch.writeCommitGraph=false',
+].flatMap((c) => ['-c', c])
+
+function gitRun(cwd: string, args: string[], env: NodeJS.ProcessEnv = {}) {
+  const res = spawnSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    timeout: 120000,
+    maxBuffer: 1024 * 1024,
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0', ...env },
+  })
+  if (res.error) throw res.error
+  if (res.status !== 0)
+    throw Error((res.stderr || res.stdout || 'git failed').trim())
+  return (res.stderr ?? '') + (res.stdout ?? '')
+}
+
+function isManagedClone(dir: string) {
+  return basename(dir) === 'dot' && basename(dirname(dir)) === '.scv-withdot'
+}
+
+function checkCloneConfig(repo: string, label = 'clone') {
+  const bad = gitRun(repo, ['config', '--local', '--name-only', '--list'])
+    .split('\n')
+    .filter(Boolean)
+    .find((k) => !CLONE_CONFIG.test(k))
+  if (bad) throw Error(`Untrusted ${label} config: ${bad}`)
+}
+
+function checkCheckout(clone: string, source: string) {
+  if (
+    realpathSync(clone) !== clone ||
+    !lstatSync(join(clone, '.git')).isDirectory()
+  )
     throw Error('Invalid checkout')
-  return target
+  checkCloneConfig(clone)
+  if (gitText(clone, ['config', '--local', 'remote.origin.url']) !== source)
+    throw Error('Checkout origin mismatch')
+}
+
+function openMirror(parent: string) {
+  const mirror = join(parent, 'mirror.git')
+  if (!existsSync(mirror)) {
+    const tmp = mkdtempSync(join(parent, 'mirror-'))
+    try {
+      gitRun(parent, ['init', '-q', '--bare', '--', tmp])
+      renameSync(tmp, mirror)
+    } catch (e) {
+      rmSync(tmp, { recursive: true, force: true })
+      if (!existsSync(mirror)) throw e
+    }
+  }
+  if (!lstatSync(mirror).isDirectory()) throw Error('Invalid mirror')
+  if (gitText(mirror, ['rev-parse', '--is-bare-repository']) !== 'true')
+    throw Error('Invalid mirror')
+  checkCloneConfig(mirror, 'mirror')
+  return mirror
+}
+
+export function syncClone(clone: string): string {
+  try {
+    gitFetch(clone)
+    if (
+      gitRun(clone, [
+        '-c',
+        'core.fsmonitor=false',
+        'status',
+        '--porcelain',
+      ]).trim()
+    )
+      return 'clone kept: local changes'
+    try {
+      gitRun(clone, ['rev-parse', '--abbrev-ref', '@{u}'])
+    } catch {
+      return 'clone kept: no upstream'
+    }
+    const before = gitText(clone, ['rev-parse', 'HEAD'])
+    try {
+      gitRun(clone, [
+        ...FETCH_CONFIG,
+        'merge',
+        '--ff-only',
+        '--no-overwrite-ignore',
+        '-q',
+        '@{u}',
+      ])
+    } catch {
+      return 'clone kept: not a fast-forward'
+    }
+    const after = gitText(clone, ['rev-parse', 'HEAD'])
+    return before === after
+      ? 'clone up to date ' + after.slice(0, 7)
+      : `clone updated ${before.slice(0, 7)}..${after.slice(0, 7)}`
+  } catch (e) {
+    return 'clone not updated: ' + String((e as Error).message).split('\n')[0]
+  }
+}
+
+export function gitFetch(clone: string) {
+  const parent = dirname(clone)
+  if (!isManagedClone(clone))
+    throw Error(
+      'Fetch needs a managed clone; workspace_exact tasks use the owner checkout',
+    )
+  const { root, source } = projectOrigin(dirname(parent))
+  if (root !== dirname(parent)) throw Error('Invalid checkout')
+  checkCheckout(clone, source)
+  const mirror = openMirror(parent)
+  const output = gitRun(mirror, [
+    ...FETCH_CONFIG,
+    'fetch',
+    '--no-tags',
+    '--prune',
+    '--',
+    source,
+    '+refs/heads/*:refs/remotes/origin/*',
+  ])
+  gitRun(
+    clone,
+    [
+      ...FETCH_CONFIG,
+      'fetch',
+      '--no-tags',
+      '--prune',
+      '--no-write-fetch-head',
+      '--',
+      mirror,
+      '+refs/remotes/origin/*:refs/remotes/origin/*',
+    ],
+    { GIT_PROTOCOL_FROM_USER: '0' },
+  )
+  return { action: 'fetch' as const, output: clip(output) }
 }
 
 const RESTRICTED_NAME =
@@ -115,7 +290,10 @@ const MAX_OUTPUT = 65536
 
 function clip(text: string) {
   if (Buffer.byteLength(text) <= MAX_OUTPUT) return text
-  return Buffer.from(text).subarray(0, MAX_OUTPUT).toString('utf8') + '\n...[truncated]'
+  return (
+    Buffer.from(text).subarray(0, MAX_OUTPUT).toString('utf8') +
+    '\n...[truncated]'
+  )
 }
 
 function walkFiles(root: string, startPath = '.', limit = 5000): string[] {
@@ -236,11 +414,12 @@ export function gitInfo(
   action: 'status' | 'diff' | 'log',
   opts: { path?: string; staged?: boolean; limit?: number } = {},
 ) {
-  const args = ['-c', 'core.fsmonitor=false']
+  if (isManagedClone(root)) checkCloneConfig(root)
+  const args = ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null']
   if (action === 'status') {
     args.push('status', '--short', '--branch')
   } else if (action === 'diff') {
-    args.push('diff')
+    args.push('diff', '--no-ext-diff', '--no-textconv')
     if (opts.staged) args.push('--staged')
   } else {
     const n = Math.min(Math.max(opts.limit ?? 10, 1), 50)
