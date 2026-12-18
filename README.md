@@ -13,7 +13,7 @@ npx --yes --allow-git=root github:scv-kr/scv-withdot setup
 npx --yes --allow-git=root github:scv-kr/scv-withdot --help
 ```
 
-두 명령은 서버를 시작하거나 설정을 저장하지 않습니다. 로컬 MCP 클라이언트에 다음과 같이 등록하세요. 서버 인수에는 `setup`을 넣지 않습니다. 사용자당 서버 하나만 실행하세요.
+두 명령은 서버를 시작하거나 설정을 저장하지 않습니다. 로컬 MCP 클라이언트에 다음과 같이 등록하세요. 서버 인수에는 `setup`을 넣지 않습니다.
 
 ```json
 {
@@ -25,6 +25,8 @@ npx --yes --allow-git=root github:scv-kr/scv-withdot --help
   }
 }
 ```
+
+Multiple clients share one HTTP server and tunnel. The last disconnect stops both. See [Multiple local clients](README.en.md#multiple-local-clients).
 
 ## Dot 연결하기
 
@@ -42,7 +44,7 @@ npx --yes --allow-git=root github:scv-kr/scv-withdot events status
 
 ## 업데이트와 도구 갱신
 
-- **최신 main 사용** 위 설정은 서버가 새로 시작될 때 npx가 GitHub 기본 브랜치에서 패키지를 확인합니다. 변경 사항을 받으려면 로컬 MCP 클라이언트를 재시작하세요. 실행 중인 서버에는 즉시 반영되지 않습니다.
+- **최신 main 사용** 위 설정은 서버가 새로 시작될 때 npx가 GitHub 기본 브랜치에서 패키지를 확인합니다. 변경 사항을 받으려면 모든 로컬 MCP 클라이언트를 재시작하세요. 실행 중인 서버에는 즉시 반영되지 않습니다.
 - **버전 고정** 패키지 이름 뒤에 `#v0.1.3`이나 커밋 SHA를 붙이세요. [빌드된 릴리즈](https://github.com/scv-kr/scv-withdot/releases/latest)나 전역 설치본은 직접 업데이트해야 합니다.
 - **도구 갱신** 도구 변경이 표시된 버전을 거쳐 업데이트하면 첫 서버 실행 때 stderr에 한 번 안내합니다. 안내가 보이면 Dot 커넥터를 다시 연결하고 새 대화를 시작하세요. 로그가 숨겨지면 `events status`의 `tool_refresh.last_notice`와 시각을 확인하세요. 마지막 안내는 재연결 후에도 기록으로 남습니다. 첫 실행은 비교 기준을 저장합니다. v0.1.0에서 올라온 경우에는 `git fetch`를 사용하기 전에 한 번 재연결하세요.
 

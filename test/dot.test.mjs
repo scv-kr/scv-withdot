@@ -1,3 +1,9 @@
+import { InMemoryTaskStore } from '@modelcontextprotocol/sdk/experimental/tasks/stores/in-memory.js'
+import {
+  CreateTaskResultSchema,
+  GetTaskResultSchema,
+} from '@modelcontextprotocol/sdk/types.js'
+import { createServer as createTcpServer, connect as dial } from 'node:net'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -638,3 +644,220 @@ test('HTTP security: lockRegistration, approve rate limit, and audit logs', asyn
   assert.ok(logs.some((l) => l.includes('mcp.auth_failed status=401')))
   assert.ok(!logs.some((l) => l.includes('secret-key')))
 })
+
+test(
+  'server exits when stdin resets without EOF',
+  { timeout: 5000 },
+  async (t) => {
+    const dir = scratch(t)
+    const server = createTcpServer()
+    t.after(() => server.close())
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    const client = dial(server.address().port, '127.0.0.1')
+    t.after(() => client.destroy())
+    const [stdin] = await once(server, 'connection')
+    const child = spawn(process.execPath, ['dist/index.js'], {
+      env: {
+        HOME: dir,
+        DOT_LOCAL_PORT: '0',
+        DOT_PUBLIC_ORIGIN: 'https://dot.example.com',
+      },
+      stdio: [stdin, 'ignore', 'pipe'],
+    })
+    stdin.destroy()
+    t.after(() => child.kill())
+    const exit = once(child, 'exit')
+    let log = ''
+    for await (const chunk of child.stderr) {
+      log += chunk
+      if (log.includes('Dot MCP connection details')) {
+        client.resetAndDestroy()
+        break
+      }
+    }
+    assert.equal((await exit)[0], 0)
+    assert.ok(
+      !readdirSync(join(dir, '.scv-withdot')).includes('connection.json'),
+    )
+  },
+)
+
+test(
+  'concurrent clients share one tunnel until the last disconnect',
+  { timeout: 12000 },
+  async (t) => {
+    const dir = scratch(t)
+    const state = join(dir, '.scv-withdot')
+    writeFileSync(
+      join(dir, 'cloudflared'),
+      `#!/bin/sh
+echo $$ >> "$HOME/starts"
+echo https://shared.trycloudflare.com >&2
+exec /bin/sleep 30
+`,
+      { mode: 0o700 },
+    )
+    const counter = join(dir, 'count.cjs')
+    writeFileSync(
+      counter,
+      `if (process.argv[2] === '--http-service')
+      require('node:fs').appendFileSync(process.env.HOME + '/launches', '1')`,
+    )
+    function launch(options = {}) {
+      const child = spawn(process.execPath, ['dist/index.js'], {
+        env: {
+          HOME: dir,
+          PATH: dir,
+          DOT_LOCAL_PORT: '0',
+          NODE_OPTIONS: '--require=' + counter,
+          ...options,
+        },
+      })
+      t.after(() => child.kill())
+      return child
+    }
+    const a = launch(),
+      b = launch()
+    await Promise.all([checkContract(a), checkContract(b)])
+    const config = join(state, 'connection.json')
+    const first = readFileSync(config, 'utf8')
+    assert.equal(
+      readFileSync(join(dir, 'starts'), 'utf8').trim().split('\n').length,
+      1,
+    )
+    assert.equal(readFileSync(join(dir, 'launches'), 'utf8'), '1')
+    const other = launch({ DOT_ALLOW_SHELL: '1' })
+    assert.equal((await once(other, 'exit'))[0], 1)
+    a.kill('SIGKILL')
+    await once(a, 'exit')
+    const c = launch()
+    await checkContract(c)
+    assert.ok(first === readFileSync(config, 'utf8'))
+    b.stdin.end()
+    assert.equal((await once(b, 'exit'))[0], 0)
+    assert.ok(first === readFileSync(config, 'utf8'))
+    c.stdin.end()
+    assert.equal((await once(c, 'exit'))[0], 0)
+    assert.ok(!readdirSync(state).includes('connection.json'))
+  },
+)
+
+test('task_wait skips unchanged status reads and detects another writer', async (t) => {
+  const dir = scratch(t)
+  const db = join(dir, 'tasks.sqlite')
+  const tasks = new Tasks(db)
+  const other = new Tasks(db)
+  const id = tasks.create(dir, true, 'review', 'test').task_id
+  const status = t.mock.method(tasks, 'status')
+  const store = new InMemoryTaskStore()
+  t.after(() => store.cleanup())
+  const { client } = await connect(t, developer(tasks, store))
+  const response = await client.request(
+    {
+      method: 'tools/call',
+      params: {
+        name: 'task_wait',
+        arguments: { task_id: id, timeout_secs: 4 },
+        task: {},
+      },
+    },
+    CreateTaskResultSchema,
+  )
+  const reads = status.mock.callCount()
+  await new Promise((resolve) => setTimeout(resolve, 650))
+  assert.equal(status.mock.callCount(), reads)
+  other.cancel(id)
+  await new Promise((resolve) => setTimeout(resolve, 500))
+  const result = await client.request(
+    { method: 'tasks/get', params: { taskId: response.task.taskId } },
+    GetTaskResultSchema,
+  )
+  assert.equal(result.status, 'completed')
+})
+
+test(
+  'last client releases the fixed port for immediate restart',
+  { timeout: 12000 },
+  async (t) => {
+    const dir = scratch(t)
+    const listener = createTcpServer()
+    listener.listen(0, '127.0.0.1')
+    await once(listener, 'listening')
+    const port = String(listener.address().port)
+    listener.close()
+    await once(listener, 'close')
+    for (const signal of ['SIGTERM', null]) {
+      const child = spawn(process.execPath, ['dist/index.js'], {
+        env: {
+          HOME: dir,
+          DOT_PUBLIC_ORIGIN: 'https://dot.example.com',
+          DOT_LOCAL_PORT: port,
+        },
+      })
+      t.after(() => child.kill())
+      await checkContract(child)
+      const exit = once(child, 'exit')
+      if (signal) child.kill(signal)
+      else child.stdin.end()
+      assert.equal((await exit)[0], 0)
+      const files = readdirSync(join(dir, '.scv-withdot'))
+      assert.ok(!files.includes('connection.json'))
+      assert.ok(!files.includes('service.sock'))
+    }
+  },
+)
+
+test(
+  'shutdown reaps a tunnel that ignores SIGTERM',
+  { timeout: 8000 },
+  async (t) => {
+    const dir = scratch(t)
+    writeFileSync(
+      join(dir, 'cloudflared'),
+      `#!/bin/sh
+trap '' TERM
+echo $$ > "$HOME/tunnel"
+echo https://slow.trycloudflare.com >&2
+exec /bin/sleep 15
+`,
+      { mode: 0o700 },
+    )
+    const child = spawn(process.execPath, ['dist/index.js'], {
+      env: { HOME: dir, PATH: dir, DOT_LOCAL_PORT: '0' },
+    })
+    t.after(() => child.kill())
+    await checkContract(child)
+    const pid = Number(readFileSync(join(dir, 'tunnel'), 'utf8'))
+    child.stdin.end()
+    await once(child, 'exit')
+    await new Promise((resolve) => setTimeout(resolve, 1300))
+    assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' })
+  },
+)
+
+test(
+  'broken stdout releases the client while stdin stays open',
+  { timeout: 6000 },
+  async (t) => {
+    const dir = scratch(t)
+    const child = spawn(process.execPath, ['dist/index.js'], {
+      env: {
+        HOME: dir,
+        DOT_PUBLIC_ORIGIN: 'https://dot.example.com',
+        DOT_LOCAL_PORT: '0',
+      },
+    })
+    t.after(() => child.kill())
+    await checkContract(child)
+    const exit = once(child, 'exit')
+    child.stdout.destroy()
+    child.stdin.write(
+      '{"jsonrpc":"2.0","method":"tools/list","params":{},"id":99}\n',
+    )
+    assert.equal((await exit)[0], 1)
+    assert.ok(
+      !readdirSync(join(dir, '.scv-withdot')).includes('connection.json'),
+    )
+  },
+)

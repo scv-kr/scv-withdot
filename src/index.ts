@@ -1,22 +1,14 @@
 #!/usr/bin/env node
-import { createServer } from 'node:http'
-import { once } from 'node:events'
+import { mkdirSync, lstatSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import {
-  mkdirSync,
-  writeFileSync,
-  renameSync,
-  rmSync,
-  lstatSync,
-} from 'node:fs'
+import { once } from 'node:events'
+import { attach, serve } from './service.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { runCli, setupGuide, usage } from './cli.js'
 import { EventHub } from './events.js'
-import { developer, version, dotToolsChangedIn } from './mcp.js'
+import { developer } from './mcp.js'
 import { Tasks } from './tasks.js'
-import { quickTunnel } from './tunnel.js'
-import { application, nonce, publicOrigin } from './http.js'
 
 const args = process.argv.slice(2)
 if (args.length === 1 && ['setup', 'help', '--help', '-h'].includes(args[0])) {
@@ -28,7 +20,8 @@ if (args.length === 1 && ['setup', 'help', '--help', '-h'].includes(args[0])) {
   const info = lstatSync(dir)
   if (!info.isDirectory() || info.mode & 0o077)
     throw Error('Expected private ~/.scv-withdot directory')
-  if (args.length) {
+  if (args.length === 1 && args[0] === '--http-service') await serve(dir)
+  else if (args.length) {
     try {
       const code = await runCli(dir, args)
       if (code === -1) console.error(usage)
@@ -41,72 +34,39 @@ if (args.length === 1 && ['setup', 'help', '--help', '-h'].includes(args[0])) {
 }
 async function start(dir: string) {
   const events = new EventHub(join(dir, 'subscriptions.json'))
-  const tasks = new Tasks(join(dir, 'tasks.sqlite'), (t) => events.dispatch(t))
+  const tasks = new Tasks(join(dir, 'tasks.sqlite'), (t, signal) =>
+    events.dispatch(t, signal),
+  )
   const local = developer(tasks)
   const controller = new AbortController()
-  const listener = createServer()
-  const config = join(dir, 'connection.json')
-  let ready = false
-  function stop(error?: Error) {
+  let lease: Awaited<ReturnType<typeof attach>> | undefined
+  async function stop(error?: Error) {
     if (controller.signal.aborted) return
-    if (error) {
-      console.error(error.message)
-      process.exitCode = 1
-    }
     controller.abort()
-    listener.close()
-    listener.closeAllConnections()
-    if (ready) rmSync(config, { force: true })
+    if (error) console.error(error.message)
+    const code = error ? 1 : 0
     process.stdin.pause()
-    setTimeout(() => process.exit(process.exitCode ?? 0), 500).unref()
+    setTimeout(() => process.exit(code), 3000).unref()
+    await local.close().catch(() => {})
+    await tasks.drain()
+    if (lease && !lease.destroyed) {
+      const closed = once(lease, 'close').catch(() => {})
+      lease.end()
+      await closed
+    }
+    process.exit(code)
   }
-  process.once('SIGINT', () => stop())
-  process.once('SIGTERM', () => stop())
-  process.stdin.once('end', () => stop())
+  process.once('SIGINT', () => void stop())
+  process.once('SIGTERM', () => void stop())
+  process.stdin.once('end', () => void stop())
+  process.stdin.once('close', () => void stop())
+  process.stdin.once('error', () => void stop())
+  process.stdout.once('error', stop)
+  process.stdout.once('close', () => void stop())
   try {
-    listener.listen(Number(process.env.DOT_LOCAL_PORT ?? 18788), '127.0.0.1')
-    await once(listener, 'listening')
-    const address = listener.address()
-    if (!address || typeof address === 'string')
-      throw Error('No local listener')
-    let app: ReturnType<typeof application> | undefined
-    listener.on('request', (req, res) => {
-      if (app) app(req, res)
-      else res.writeHead(503).end()
-    })
+    lease = await attach(dir, controller.signal, stop)
     await local.connect(new StdioServerTransport())
-    const fixed = process.env.DOT_PUBLIC_ORIGIN?.trim()
-    const origin = fixed
-      ? publicOrigin(fixed)
-      : await quickTunnel(address.port, controller.signal, stop)
-    const key = nonce()
-    const envOn = (name: string) =>
-      process.env[name] === '1' || process.env[name] === 'true'
-    app = application(
-      origin,
-      key,
-      tasks,
-      fixed ? join(dir, 'oauth.json') : undefined,
-      {
-        allowShell: envOn('DOT_ALLOW_SHELL'),
-        allowChecks: envOn('DOT_ALLOW_CHECKS'),
-        lockRegistration: envOn('DOT_LOCK_REGISTRATION'),
-        events,
-      },
-    )
-    const tmp = config + '.' + process.pid
-    writeFileSync(
-      tmp,
-      JSON.stringify({ url: origin + '/mcp', approvalKey: key }, null, 2) +
-        '\n',
-      { flag: 'wx', mode: 0o600 },
-    )
-    renameSync(tmp, config)
-    ready = true
-    const notice = events.serverStarted(version, dotToolsChangedIn)
-    if (notice) console.error(notice)
-    console.error('Dot MCP connection details in ' + config)
   } catch (e) {
-    stop(e as Error)
+    await stop(e as Error)
   }
 }

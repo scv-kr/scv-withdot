@@ -49,14 +49,14 @@ function tool<S extends z.ZodRawShape>(
   )
 }
 
-export function developer(tasks: Tasks) {
+export function developer(tasks: Tasks, taskStore = new InMemoryTaskStore()) {
   const server = new McpServer(
     { name: 'scv-withdot', version },
     {
       capabilities: {
         tasks: { list: {}, cancel: {}, requests: { tools: { call: {} } } },
       },
-      taskStore: new InMemoryTaskStore(),
+      taskStore,
     },
   )
   tool(
@@ -82,7 +82,7 @@ export function developer(tasks: Tasks) {
   tool(
     server,
     'task_list',
-    'List Dot tasks oldest first.',
+    'List Dot tasks oldest first. Prefer summary=true and limit=20 for recent tasks.',
     {
       assistant: who.optional(),
       summary: z.boolean().optional(),
@@ -108,7 +108,7 @@ export function developer(tasks: Tasks) {
   tool(
     server,
     'task_get',
-    'Read status and incremental updates. Pass next_cursor as after. Set compact=true to omit duplicate top-level task fields.',
+    'Read status and incremental updates. Prefer compact=true and pass next_cursor as after on subsequent calls.',
     {
       ...id,
       compact: z.boolean().optional(),
@@ -198,11 +198,30 @@ export function developer(tasks: Tasks) {
     if (running) return
     running = true
     try {
+      const cache = new Map<string, ReturnType<Tasks['status']>>()
+      let previous: ReturnType<Tasks['dataVersion']> | undefined
+      let lastSignal: AbortSignal | undefined
       while (waiting.size) {
+        const signal = tasks.changeSignal
+        let version
+        try {
+          version = tasks.dataVersion()
+        } catch (error) {
+          console.error('Task database version unavailable', error)
+        }
+        if (
+          version === undefined ||
+          version !== previous ||
+          signal !== lastSignal
+        )
+          cache.clear()
+        previous = version
+        lastSignal = signal
         for (const [id, group] of waiting) {
           let job
           try {
-            job = tasks.status(id)
+            job = cache.get(id) ?? tasks.status(id)
+            cache.set(id, job)
           } catch (err) {
             console.error('Task status unavailable', err)
             job = null
@@ -215,9 +234,18 @@ export function developer(tasks: Tasks) {
               group.delete(check)
             }
           }
-          if (!group.size) waiting.delete(id)
+          if (!group.size) {
+            waiting.delete(id)
+            cache.delete(id)
+          }
         }
-        if (waiting.size) await delay(250, undefined, { ref: false })
+        if (waiting.size) {
+          try {
+            await delay(250, undefined, { ref: false, signal })
+          } catch (error) {
+            if (!signal.aborted) throw error
+          }
+        }
       }
     } finally {
       running = false

@@ -242,12 +242,19 @@ export class EventHub {
       }
     }, false)
   }
-  private async sendSigned(sub: Subscription, id: string, body: string) {
+  private async sendSigned(
+    sub: Subscription,
+    id: string,
+    body: string,
+    signal?: AbortSignal,
+  ) {
     const ts = String(Math.floor(Date.now() / 1000))
     const response = await fetch(sub.url, {
       method: 'POST',
       redirect: 'manual',
-      signal: AbortSignal.timeout(12000),
+      signal: signal
+        ? AbortSignal.any([signal, AbortSignal.timeout(12000)])
+        : AbortSignal.timeout(12000),
       headers: {
         'content-type': 'application/json',
         'webhook-id': id,
@@ -436,7 +443,7 @@ export class EventHub {
     }
     throw new EventRpcError(-32601, 'Method not found')
   }
-  async dispatch(task: Job): Promise<NotifyResult> {
+  async dispatch(task: Job, signal?: AbortSignal): Promise<NotifyResult> {
     const { event, targets } = this.transaction(() => {
       const next = this.end() + 1
       const cursor = String(next)
@@ -463,9 +470,11 @@ export class EventHub {
     await Promise.all(
       targets.map(async (sub) => {
         for (let attempt = 0; attempt < 5; attempt++) {
-          if (attempt > 0) await delay(200 * 2 ** (attempt - 1))
           try {
-            const res = await this.sendSigned(sub, event.eventId, body)
+            signal?.throwIfAborted()
+            if (attempt > 0)
+              await delay(200 * 2 ** (attempt - 1), undefined, { signal })
+            const res = await this.sendSigned(sub, event.eventId, body, signal)
             if (res.status >= 200 && res.status < 300) {
               ok++
               return
@@ -486,7 +495,7 @@ export class EventHub {
             )
               return
           } catch {
-            // retryable transport error
+            if (signal?.aborted) return
           }
         }
       }),

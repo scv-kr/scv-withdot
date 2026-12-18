@@ -54,7 +54,7 @@ export type Rules = {
   branch: string | null
 }
 export type NotifyResult = { delivered: boolean; reason: string }
-export type Notify = (task: Job) => Promise<NotifyResult>
+export type Notify = (task: Job, signal: AbortSignal) => Promise<NotifyResult>
 function normWorkspace(path: string) {
   try {
     return realpathSync(path)
@@ -105,11 +105,22 @@ export class Tasks {
       `)
     })
   }
+  private changes = new AbortController()
+  get changeSignal() {
+    return this.changes.signal
+  }
+  dataVersion() {
+    return this.db.prepare('PRAGMA data_version').get()!.data_version
+  }
   private transaction<T>(run: () => T, write = true): T {
     this.db.exec(write ? 'BEGIN IMMEDIATE' : 'BEGIN')
     try {
       const value = run()
       this.db.exec('COMMIT')
+      if (write) {
+        this.changes.abort()
+        this.changes = new AbortController()
+      }
       return value
     } catch (err) {
       this.db.exec('ROLLBACK')
@@ -313,11 +324,23 @@ export class Tasks {
     }
     return this.wake(t, note)
   }
+  private pending = new Set<Promise<NotifyResult>>()
+  async drain() {
+    if (!this.pending.size) return
+    const timeout = setTimeout(() => this.dispatchAbort.abort(), 2000)
+    try {
+      await Promise.allSettled(this.pending)
+    } finally {
+      clearTimeout(timeout)
+    }
+  }
+  private dispatchAbort = new AbortController()
   wake(t: Job, note?: string) {
     const { request, done } = this.startWake(t, note)
-    void done.catch((e) =>
-      console.error('Wake status update failed', e.message),
-    )
+    this.pending.add(done)
+    void done
+      .finally(() => this.pending.delete(done))
+      .catch((e) => console.error('Wake status update failed', e.message))
     return request
   }
   async wakeAndWait(t: Job) {
@@ -371,7 +394,7 @@ export class Tasks {
   private async deliver(t: Job, key: string, notify: Notify) {
     let result: NotifyResult
     try {
-      result = await notify(t)
+      result = await notify(t, this.dispatchAbort.signal)
     } catch {
       result = { delivered: false, reason: 'dispatch_error' }
     }

@@ -238,3 +238,45 @@ test('tool refresh notice is emitted once per changed revision and persists in C
   assert.equal(status().last_notice.message, notice)
   assert.ok(open().serverStarted('0.1.9', '0.1.9'))
 })
+
+test('shutdown waits for pending MCP delivery and its database update', async (t) => {
+  const dir = scratch(t)
+  let release
+  const tasks = new Tasks(
+    join(dir, 'tasks.sqlite'),
+    () =>
+      new Promise((resolve) => {
+        release = resolve
+      }),
+  )
+  const { task_id } = tasks.create(dir, true, 'review', 'test')
+  const drained = tasks.drain()
+  release({ delivered: true, reason: 'test' })
+  await drained
+  assert.equal(tasks.status(task_id).state, 'wake_delivered')
+})
+
+test(
+  'shutdown cancels a stalled webhook and records failure',
+  { timeout: 4000 },
+  async (t) => {
+    const hub = new EventHub()
+    let attempts = 0
+    t.mock.method(globalThis, 'fetch', async (_url, opts) => {
+      const body = JSON.parse(opts.body)
+      if (body.challenge) return Response.json({ challenge: body.challenge })
+      attempts++
+      return new Promise((_, reject) =>
+        opts.signal.addEventListener('abort', () => reject(opts.signal.reason)),
+      )
+    })
+    await hub.handleRpc('events/subscribe', subscribe)
+    const tasks = new Tasks(':memory:', (job, signal) =>
+      hub.dispatch(job, signal),
+    )
+    const { task_id } = tasks.create(scratch(t), true, 'review', 'test')
+    await tasks.drain()
+    assert.equal(attempts, 1)
+    assert.equal(tasks.status(task_id).state, 'wake_failed')
+  },
+)

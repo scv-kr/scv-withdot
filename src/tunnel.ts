@@ -13,6 +13,16 @@ export function quickTunnel(
       ['tunnel', '--no-autoupdate', '--url', 'http://127.0.0.1:' + port],
       { stdio: ['ignore', 'pipe', 'pipe'], signal },
     )
+    signal.addEventListener(
+      'abort',
+      () => {
+        if (!child.pid || child.exitCode !== null || child.signalCode !== null)
+          return
+        const force = setTimeout(() => child.kill('SIGKILL'), 500)
+        child.once('exit', () => clearTimeout(force))
+      },
+      { once: true },
+    )
     const timeout = setTimeout(() => {
       reject(
         new Error(

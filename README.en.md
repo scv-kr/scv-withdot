@@ -13,7 +13,7 @@ npx --yes --allow-git=root github:scv-kr/scv-withdot setup
 npx --yes --allow-git=root github:scv-kr/scv-withdot --help
 ```
 
-These commands print the setup guide or help without starting the server or saving settings. Register the server in your local MCP client as shown below. Leave `setup` out of the server arguments. Run one instance per user.
+These commands print the setup guide or help without starting the server or saving settings. Register the server in your local MCP client as shown below. Leave `setup` out of the server arguments.
 
 ```json
 {
@@ -25,6 +25,14 @@ These commands print the setup guide or help without starting the server or savi
   }
 }
 ```
+
+## Multiple local clients
+
+Local MCP clients under the same Linux home directory share one HTTP server and one tunnel. Each keeps its own stdio connection. Use the same package version, origin, port, and permission flags in all clients. Close all clients before upgrading or changing settings. The first client starts the shared service. Its environment supplies the tunnel and command execution settings.
+
+Each client allows up to two seconds for pending webhook deliveries on shutdown. If delivery fails, check the task status before retrying with `task wake ID`. The last disconnect stops the service and tunnel and removes `connection.json`. The next Quick Tunnel gets a new URL.
+
+The service tracks clients through `~/.scv-withdot/service.sock`. Keep this path within the Linux socket limit of 107 bytes. The files `startup.sqlite` and `service.sqlite` coordinate startup and service ownership. Their presence after shutdown is normal.
 
 ## Connect Dot
 
@@ -42,7 +50,7 @@ Subscriptions last up to seven days. If `warning` is `no_active_subscription`, a
 
 ## Updates and tool refresh
 
-- **Follow main.** With the configuration above, npx checks the GitHub default branch when launching the server. Restart the local MCP client to pick up changes. A running process keeps its existing code.
+- **Follow main.** With the configuration above, npx checks the GitHub default branch when launching the server. Restart all local MCP clients to pick up changes. A running process keeps its existing code.
 - **Pin a version.** Append `#v0.1.3` or a commit SHA to the package spec. Update [prebuilt releases](https://github.com/scv-kr/scv-withdot/releases/latest) and global installations manually.
 - **Refresh tools.** If an upgrade crosses a release marked as requiring a tool refresh, the server prints a one-time notice to stderr on first startup. Reconnect the Dot connector and start a new chat. If your client hides logs, check the message and timestamp under `tool_refresh.last_notice` in `events status`. The last notice remains as history after reconnection. The first tracked startup establishes a baseline. If upgrading from v0.1.0, reconnect once to use `git fetch`.
 
