@@ -23,6 +23,13 @@ function entry(root: string) {
   return join(root, 'node_modules', name, 'dist', 'index.js')
 }
 
+async function checkEntry(root: string) {
+  const { stdout } = await run(process.execPath, [entry(root), '--help'], {
+    cwd: root, timeout: 3000, killSignal: 'SIGKILL',
+  })
+  if (!stdout.trim()) throw Error('Empty launcher output')
+}
+
 async function install(root: string, current: string) {
   const signal = AbortSignal.timeout(3000)
   const response = await fetch('https://api.github.com/repos/scv-kr/' + name + '/releases/latest', { signal })
@@ -49,9 +56,10 @@ async function install(root: string, current: string) {
       { cwd: stage, timeout: 15000, killSignal: 'SIGKILL' })
     const pkg = JSON.parse(readFileSync(join(stage, 'node_modules', name, 'package.json'), 'utf8'))
     if (pkg.name !== name || pkg.version !== next) throw Error('Unexpected package identity')
-    await run(process.execPath, [entry(stage), '--help'], { cwd: stage, timeout: 3000 })
+    await checkEntry(stage)
     renameSync(stage, join(root, next))
     console.error(name + ' updated to ' + next)
+    return next
   } finally {
     rmSync(stage, { recursive: true, force: true })
   }
@@ -65,20 +73,25 @@ export async function useUpdate(dir: string) {
       existsSync(entry(join(root, v)))).sort(compare).at(-1)
   }
   let selected: string | undefined
+  let installed: string | undefined
   try {
     mkdirSync(root, { recursive: true, mode: 0o700 })
+    selected = latest()
     const path = join(root, 'update.sqlite')
+    const deadline = performance.now() + 3000
     let lock = tryLock(path)
     const leader = !!lock
     while (!lock) {
-      await delay(100)
+      const remaining = deadline - performance.now()
+      if (remaining <= 0) throw Error('Update lock timed out')
+      await delay(Math.min(100, remaining))
       lock = tryLock(path)
     }
     try {
       selected = latest()
       if (leader && !existsSync(join(dir, 'service.sock'))) {
-        await install(root, selected ?? version)
-        selected = latest()
+        installed = await install(root, selected ?? version)
+        selected = installed ?? selected
       }
     } finally {
       lock.close()
@@ -87,7 +100,17 @@ export async function useUpdate(dir: string) {
     console.error(name + ' update skipped:', (error as Error).message.split('\n')[0])
   }
   if (!selected) return false
-  process.argv[1] = entry(join(root, selected))
-  await import(pathToFileURL(process.argv[1]).href)
-  return true
+  const original = process.argv[1]
+  const bundle = join(root, selected)
+  try {
+    if (selected !== installed) await checkEntry(bundle)
+    process.argv[1] = entry(bundle)
+    await import(pathToFileURL(process.argv[1]).href)
+    return true
+  } catch (error) {
+    process.argv[1] = original
+    console.error(name + ' failed to load ' + selected + ', using ' + version + ':',
+      String(error).split('\n')[0])
+    return false
+  }
 }

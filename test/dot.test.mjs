@@ -1108,3 +1108,48 @@ exec /bin/sleep 10
   assert.ok(!files.includes('service.sock'))
   assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' })
 })
+
+test('task_wait separates direct and augmented deadlines', async (t) => {
+  const tasks = new Tasks(':memory:')
+  const task_id = (await tasks.create(scratch(t), true, 'review', 'wait')).task_id
+  const store = new InMemoryTaskStore()
+  t.after(() => store.cleanup())
+  const { client, call } = await connect(t, developer(tasks, store))
+  let now = Date.now()
+  t.mock.method(Date, 'now', () => now)
+  const request = (args) => client.request({
+    method: 'tools/call',
+    params: { name: 'task_wait', arguments: { task_id, ...args }, task: {} },
+  }, CreateTaskResultSchema)
+  const normal = await request({})
+  const long = await request({ timeout_secs: 600 })
+  const direct = call('task_wait', { task_id })
+  const capped = call('task_wait', { task_id, timeout_secs: 600 })
+  const tick = async (seconds) => {
+    now += seconds * 1000
+    await new Promise(resolve => setTimeout(resolve, 400))
+  }
+  const status = async (handle) => (await client.request({
+    method: 'tasks/get', params: { taskId: handle.task.taskId },
+  }, GetTaskResultSchema)).status
+  try {
+    await tick(0)
+    assert.equal(store.getAllTasks().length, 4)
+    for (const [seconds, count] of [[9, 0], [1, 1], [19, 1], [1, 2]]) {
+      await tick(seconds)
+      assert.equal(store.getAllTasks().filter(task => task.status === 'completed').length, count)
+    }
+    assert.equal((await direct).timed_out, true)
+    assert.equal((await capped).timed_out, true)
+    await tick(269)
+    assert.equal(await status(normal), 'working')
+    await tick(1)
+    assert.equal(await status(normal), 'completed')
+    assert.equal(await status(long), 'working')
+    await tick(300)
+    assert.equal(await status(long), 'completed')
+  } finally {
+    tasks.cancel(task_id)
+    await Promise.allSettled([direct, capped])
+  }
+})

@@ -1,3 +1,6 @@
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
+import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
@@ -48,3 +51,34 @@ test('MCP startup verifies a release, runs it and reuses it offline', async (t) 
   assert.equal(await run('offline'), 'updated')
   assert.equal(await run('disabled'), '')
 })
+
+for (const failure of ['busy lock', 'broken import', 'empty entry']) {
+  test('MCP starts the installed version after ' + failure, async (t) => {
+    const home = mkdtempSync(join(tmpdir(), 'scv-fallback-'))
+    t.after(() => rmSync(home, { recursive: true, force: true }))
+    const root = join(home, '.scv-withdot', 'updates')
+    mkdirSync(root, { recursive: true, mode: 0o700 })
+    if (failure === 'busy lock') {
+      const db = new DatabaseSync(join(root, 'update.sqlite'))
+      t.after(() => db.close())
+      db.exec('BEGIN EXCLUSIVE')
+    } else {
+      const dist = join(root, '1.10.0/node_modules/scv-withdot/dist')
+      mkdirSync(dist, { recursive: true })
+      writeFileSync(join(dist, 'index.js'), failure === 'empty entry' ? '' :
+        "if (process.argv[2] === '--help') console.log('scv-withdot [command]'); else throw Error('broken')")
+    }
+    const mock = join(home, 'offline.mjs')
+    writeFileSync(mock, "globalThis.fetch = async () => { throw Error('offline') }")
+    const transport = new StdioClientTransport({
+      command: process.execPath, args: ['--import', mock, resolve('dist/index.js')],
+      cwd: home, stderr: 'pipe',
+      env: { HOME: home, SCV_AUTO_UPDATE: '1', DOT_PUBLIC_ORIGIN: 'https://example.invalid', DOT_LOCAL_PORT: '0' },
+    })
+    const client = new Client({ name: 'fallback', version: '1' })
+    t.after(() => client.close())
+    await client.connect(transport, { timeout: 7000 })
+    assert.equal(client.getServerVersion().version, JSON.parse(readFileSync('package.json')).version)
+    assert.ok((await client.listTools()).tools.some(tool => tool.name === 'task_wait'))
+  })
+}
