@@ -44,14 +44,18 @@ npx --yes --allow-git=root github:scv-kr/scv-withdot events status
 
 ## 업데이트와 도구 갱신
 
+On the first MCP start after all clients exit, the launcher checks the latest stable GitHub release. It verifies the SHA-256 digest of `scv-withdot-<version>.tgz` against the release asset metadata, installs it with npm scripts disabled, and checks `--help` before activation. The launcher uses the newest verified copy in `~/.scv-withdot/updates/` if it is newer than the base installation. A failed check or install leaves the previous version available. CLI commands do not initiate updates.
+
+Install a launcher with this feature once. Global, npx and local builds use the same cache. To pin a version or test a local build, set `SCV_AUTO_UPDATE=0` in the MCP environment as well as selecting the desired revision. This skips both the release check and cached copies.
+
 - **최신 main 사용** 위 설정은 서버가 새로 시작될 때 npx가 GitHub 기본 브랜치에서 패키지를 확인합니다. 변경 사항을 받으려면 모든 로컬 MCP 클라이언트를 재시작하세요. 실행 중인 서버에는 즉시 반영되지 않습니다.
-- **버전 고정** 패키지 이름 뒤에 `#v0.1.6`이나 커밋 SHA를 붙이세요. [빌드된 릴리즈](https://github.com/scv-kr/scv-withdot/releases/latest)나 전역 설치본은 직접 업데이트해야 합니다.
+- **버전 고정** 패키지 이름 뒤에 `#v0.1.7`이나 커밋 SHA를 붙이세요. `SCV_AUTO_UPDATE=0`을 함께 설정하세요.
 - **도구 갱신** 도구 변경이 표시된 버전을 거쳐 업데이트하면 첫 서버 실행 때 stderr에 한 번 안내합니다. 안내가 보이면 Dot 커넥터를 다시 연결하고 새 대화를 시작하세요. 로그가 숨겨지면 `events status`의 `tool_refresh.last_notice`와 시각을 확인하세요. 마지막 안내는 재연결 후에도 기록으로 남습니다. 첫 실행은 비교 기준을 저장합니다. v0.1.0에서 올라온 경우에는 `git fetch`를 사용하기 전에 한 번 재연결하세요.
 
-빌드된 v0.1.6을 바로 확인하려면 다음 명령을 사용하세요.
+빌드된 v0.1.7을 바로 확인하려면 다음 명령을 사용하세요.
 
 ```sh
-pkg=https://github.com/scv-kr/scv-withdot/releases/download/v0.1.6/scv-withdot-0.1.6.tgz
+pkg=https://github.com/scv-kr/scv-withdot/releases/download/v0.1.7/scv-withdot-0.1.7.tgz
 npx --yes --allow-remote=root --package="$pkg" scv-withdot --help
 ```
 

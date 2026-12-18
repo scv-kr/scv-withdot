@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { useUpdate } from './update.js'
 import { mkdirSync, lstatSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -31,7 +32,7 @@ if (args.length === 1 && ['setup', 'help', '--help', '-h'].includes(args[0])) {
       console.error((e as Error).message)
       process.exitCode = 1
     }
-  } else await start(dir)
+  } else if (!(await useUpdate(dir))) await start(dir)
 }
 async function start(dir: string) {
   const events = await EventHub.open(join(dir, 'subscriptions.json'))

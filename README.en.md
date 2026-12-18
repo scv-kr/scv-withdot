@@ -50,14 +50,18 @@ Subscriptions last up to seven days. If `warning` is `no_active_subscription`, a
 
 ## Updates and tool refresh
 
+On the first MCP start after all clients exit, the launcher checks the latest stable GitHub release. It verifies the SHA-256 digest of `scv-withdot-<version>.tgz` against the release asset metadata, installs it with npm scripts disabled, and checks `--help` before activation. The launcher uses the newest verified copy in `~/.scv-withdot/updates/` if it is newer than the base installation. A failed check or install leaves the previous version available. CLI commands do not initiate updates.
+
+Install a launcher with this feature once. Global, npx and local builds use the same cache. To pin a version or test a local build, set `SCV_AUTO_UPDATE=0` in the MCP environment as well as selecting the desired revision. This skips both the release check and cached copies.
+
 - **Follow main.** With the configuration above, npx checks the GitHub default branch when launching the server. Restart all local MCP clients to pick up changes. A running process keeps its existing code.
-- **Pin a version.** Append `#v0.1.6` or a commit SHA to the package spec. Update [prebuilt releases](https://github.com/scv-kr/scv-withdot/releases/latest) and global installations manually.
+- **Pin a version.** Append `#v0.1.7` or a commit SHA to the package spec. Set `SCV_AUTO_UPDATE=0` to keep the selected version.
 - **Refresh tools.** If an upgrade crosses a release marked as requiring a tool refresh, the server prints a one-time notice to stderr on first startup. Reconnect the Dot connector and start a new chat. If your client hides logs, check the message and timestamp under `tool_refresh.last_notice` in `events status`. The last notice remains as history after reconnection. The first tracked startup establishes a baseline. If upgrading from v0.1.0, reconnect once to use `git fetch`.
 
-To try the prebuilt v0.1.6 package, run the following command.
+To try the prebuilt v0.1.7 package, run the following command.
 
 ```sh
-pkg=https://github.com/scv-kr/scv-withdot/releases/download/v0.1.6/scv-withdot-0.1.6.tgz
+pkg=https://github.com/scv-kr/scv-withdot/releases/download/v0.1.7/scv-withdot-0.1.7.tgz
 npx --yes --allow-remote=root --package="$pkg" scv-withdot --help
 ```
 

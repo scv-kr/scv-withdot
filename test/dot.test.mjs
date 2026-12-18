@@ -67,7 +67,7 @@ test(
     mkdirSync(ws)
     const child = spawn(process.execPath, [join(process.cwd(), 'dist/index.js')], {
       cwd: ws,
-      env: { HOME: dir, PATH: dir, DOT_LOCAL_PORT: '0' },
+      env: { SCV_AUTO_UPDATE: '0', HOME: dir, PATH: dir, DOT_LOCAL_PORT: '0' },
       stdio: ['pipe', 'pipe', 'inherit'],
     })
     t.after(() => child.kill())
@@ -299,7 +299,7 @@ test('remote tools, opt-in checks/shell, and CLI', async (t) => {
   const cliOut = execFileSync(
     process.execPath,
     ['dist/index.js', 'events', 'status'],
-    { env: { ...process.env, HOME: dir }, encoding: 'utf8' },
+    { env: { ...process.env, SCV_AUTO_UPDATE: '0', HOME: dir }, encoding: 'utf8' },
   )
   assert.equal(JSON.parse(cliOut).subscriptions.length, 0)
 })
@@ -664,7 +664,7 @@ test(
     const [stdin] = await once(server, 'connection')
     const child = spawn(process.execPath, ['dist/index.js'], {
       env: {
-        HOME: dir,
+        SCV_AUTO_UPDATE: '0', HOME: dir,
         DOT_LOCAL_PORT: '0',
         DOT_PUBLIC_ORIGIN: 'https://dot.example.com',
       },
@@ -712,7 +712,7 @@ exec /bin/sleep 30
     function launch(options = {}) {
       const child = spawn(process.execPath, ['dist/index.js'], {
         env: {
-          HOME: dir,
+          SCV_AUTO_UPDATE: '0', HOME: dir,
           PATH: dir,
           DOT_LOCAL_PORT: '0',
           NODE_OPTIONS: '--require=' + counter,
@@ -795,7 +795,7 @@ test(
     for (const signal of ['SIGTERM', null]) {
       const child = spawn(process.execPath, ['dist/index.js'], {
         env: {
-          HOME: dir,
+          SCV_AUTO_UPDATE: '0', HOME: dir,
           DOT_PUBLIC_ORIGIN: 'https://dot.example.com',
           DOT_LOCAL_PORT: port,
         },
@@ -829,7 +829,7 @@ exec /bin/sleep 15
       { mode: 0o700 },
     )
     const child = spawn(process.execPath, ['dist/index.js'], {
-      env: { HOME: dir, PATH: dir, DOT_LOCAL_PORT: '0' },
+      env: { SCV_AUTO_UPDATE: '0', HOME: dir, PATH: dir, DOT_LOCAL_PORT: '0' },
     })
     t.after(() => child.kill())
     await checkContract(child)
@@ -848,7 +848,7 @@ test(
     const dir = scratch(t)
     const child = spawn(process.execPath, ['dist/index.js'], {
       env: {
-        HOME: dir,
+        SCV_AUTO_UPDATE: '0', HOME: dir,
         DOT_PUBLIC_ORIGIN: 'https://dot.example.com',
         DOT_LOCAL_PORT: '0',
       },
@@ -942,7 +942,7 @@ test(
     const child = spawn(process.execPath, [join(process.cwd(), 'dist/index.js')], {
       cwd: workspace,
       env: {
-        HOME: dir,
+        SCV_AUTO_UPDATE: '0', HOME: dir,
         PATH: emptyBin,
         DOT_LOCAL_PORT: '0',
         DOT_PUBLIC_ORIGIN: 'https://fixed.example.com/',
@@ -961,7 +961,7 @@ test(
 
     const bad = spawn(process.execPath, ['dist/index.js'], {
       env: {
-        HOME: dir,
+        SCV_AUTO_UPDATE: '0', HOME: dir,
         PATH: emptyBin,
         DOT_LOCAL_PORT: '0',
         DOT_PUBLIC_ORIGIN: 'http://insecure.example.com',
@@ -1094,7 +1094,7 @@ echo https://exit.trycloudflare.com >&2
 exec /bin/sleep 10
 `, { mode: 0o700 })
   const child = spawn(process.execPath, ['dist/index.js'], {
-    env: { HOME: dir, PATH: dir, DOT_LOCAL_PORT: '0' },
+    env: { SCV_AUTO_UPDATE: '0', HOME: dir, PATH: dir, DOT_LOCAL_PORT: '0' },
   })
   t.after(() => child.kill())
   await checkContract(child)

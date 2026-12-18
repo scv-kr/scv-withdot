@@ -34,7 +34,7 @@ function socketPath(dir: string) {
   return path
 }
 
-function tryLock(path: string) {
+export function tryLock(path: string) {
   const lock = new DatabaseSync(path)
   try {
     lock.exec('BEGIN EXCLUSIVE')

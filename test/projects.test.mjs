@@ -145,7 +145,7 @@ test('two project CLIs isolate tasks and rules while Dot claims one queue', { ti
   mkdirSync(b)
   execFileSync('git', ['init', '-q'], { cwd: a })
   const bin = join(process.cwd(), 'dist/index.js')
-  const env = { HOME: home, PATH: '/usr/bin:/bin', DOT_LOCAL_PORT: '0', DOT_PUBLIC_ORIGIN: 'https://example.invalid' }
+  const env = { SCV_AUTO_UPDATE: '0', HOME: home, PATH: '/usr/bin:/bin', DOT_LOCAL_PORT: '0', DOT_PUBLIC_ORIGIN: 'https://example.invalid' }
   const cli = (cwd, ...args) => execFileSync(process.execPath, [bin, ...args], { cwd, env, encoding: 'utf8' })
   const { StdioClientTransport } = await import('@modelcontextprotocol/sdk/client/stdio.js')
   async function open(cwd) {
@@ -268,7 +268,7 @@ test('project move restores accepted work, rules and checks without merging exis
   mkdirSync(conflict)
   const bin = join(process.cwd(), 'dist/index.js')
   const cli = (cwd, ...args) => execFileSync(process.execPath,[bin,...args],{
-    cwd, encoding:'utf8', env:{HOME:home,PATH:'/usr/bin:/bin'},stdio:'pipe',
+    cwd, encoding:'utf8', env:{SCV_AUTO_UPDATE:'0',HOME:home,PATH:'/usr/bin:/bin'},stdio:'pipe',
   })
   cli(old,'rules','set','--text','keep')
   cli(old,'check','set','--workspace',old,'--name','test','--','echo','ok')
@@ -338,7 +338,7 @@ test('CLI subcommands for rules, check, and task', async (t) => {
   const run = (...args) =>
     execFileSync(process.execPath, [join(process.cwd(), 'dist/index.js'), ...args], {
       cwd: ws,
-      env: { ...process.env, HOME: home },
+      env: { ...process.env, SCV_AUTO_UPDATE: '0', HOME: home },
       encoding: 'utf8',
     })
 
