@@ -1,6 +1,6 @@
 {
   "name": "scv-withdot",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "dotToolsChangedIn": "0.1.5",
   "type": "module",
   "engines": {

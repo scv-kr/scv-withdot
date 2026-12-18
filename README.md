@@ -45,13 +45,13 @@ npx --yes --allow-git=root github:scv-kr/scv-withdot events status
 ## 업데이트와 도구 갱신
 
 - **최신 main 사용** 위 설정은 서버가 새로 시작될 때 npx가 GitHub 기본 브랜치에서 패키지를 확인합니다. 변경 사항을 받으려면 모든 로컬 MCP 클라이언트를 재시작하세요. 실행 중인 서버에는 즉시 반영되지 않습니다.
-- **버전 고정** 패키지 이름 뒤에 `#v0.1.5`이나 커밋 SHA를 붙이세요. [빌드된 릴리즈](https://github.com/scv-kr/scv-withdot/releases/latest)나 전역 설치본은 직접 업데이트해야 합니다.
+- **버전 고정** 패키지 이름 뒤에 `#v0.1.6`이나 커밋 SHA를 붙이세요. [빌드된 릴리즈](https://github.com/scv-kr/scv-withdot/releases/latest)나 전역 설치본은 직접 업데이트해야 합니다.
 - **도구 갱신** 도구 변경이 표시된 버전을 거쳐 업데이트하면 첫 서버 실행 때 stderr에 한 번 안내합니다. 안내가 보이면 Dot 커넥터를 다시 연결하고 새 대화를 시작하세요. 로그가 숨겨지면 `events status`의 `tool_refresh.last_notice`와 시각을 확인하세요. 마지막 안내는 재연결 후에도 기록으로 남습니다. 첫 실행은 비교 기준을 저장합니다. v0.1.0에서 올라온 경우에는 `git fetch`를 사용하기 전에 한 번 재연결하세요.
 
-빌드된 v0.1.5을 바로 확인하려면 다음 명령을 사용하세요.
+빌드된 v0.1.6을 바로 확인하려면 다음 명령을 사용하세요.
 
 ```sh
-pkg=https://github.com/scv-kr/scv-withdot/releases/download/v0.1.5/scv-withdot-0.1.5.tgz
+pkg=https://github.com/scv-kr/scv-withdot/releases/download/v0.1.6/scv-withdot-0.1.6.tgz
 npx --yes --allow-remote=root --package="$pkg" scv-withdot --help
 ```
 
@@ -76,6 +76,10 @@ Start the MCP client and CLI in the project directory. The first startup assigns
 | 추가 조회 | `task_get` → `updates_only: true`, `after: next_cursor`, `activity_limit: 1–500` → `task` (summary), `activity.lines`, `messages`, `more` |
 | 진행 상황 | `task_get`에 `compact: true`를 지정하고 `next_cursor`를 다음 요청의 `after`로 전달하세요. 메시지는 최대 32개씩 반환됩니다. |
 | 전달 실패 | CLI의 `task send`와 `task wake`는 전달 실패 시 종료 코드 2를 반환합니다. 메시지는 이미 저장되므로 `task wake ID`로만 재시도하세요. |
+
+Call `task_wait` with `{"task_id":"…","timeout_secs":5}` to receive the state and result directly. Choose a timeout shorter than your client's request limit (default 300 seconds, range 0–600 for this tool). If `timed_out` is true, the job continues. To check progress, call `task_get` with `{"id":"…","compact":true}`. Omit `updates_only` to read the full `task.result` instead of the `result_head` preview.
+
+MCP Tasks clients can send `{"name":"task_wait","arguments":{"task_id":"…"},"task":{}}` as `tools/call` parameters to receive a handle immediately. Use the returned `task.taskId` for `tasks/get` and `tasks/result`.
 
 ## 권한과 데이터
 

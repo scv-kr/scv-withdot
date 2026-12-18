@@ -124,7 +124,7 @@ export function developer(tasks: Tasks, taskStore = new InMemoryTaskStore()) {
   tool(
     server,
     'task_get',
-    'Read status and incremental updates. Use compact=true initially, then updates_only=true with after=next_cursor. Set activity_limit to page history.',
+    'Read status and incremental updates. Use compact=true initially, then updates_only=true with after=next_cursor. Set activity_limit to page history. For the full task.result, call with compact=true and omit updates_only.',
     {
       ...id,
       compact: z.boolean().optional(),
@@ -280,9 +280,9 @@ export function developer(tasks: Tasks, taskStore = new InMemoryTaskStore()) {
     'task_wait',
     {
       description:
-        'Return an MCP task immediately. Use tasks/get and tasks/result.',
+        'Wait for a terminal state or timeout (default 300s, max 600s). Use a short timeout for direct calls. With task augmentation, use tasks/get and tasks/result.',
       inputSchema: { task_id: str, timeout_secs: count.max(600).optional() },
-      execution: { taskSupport: 'required' },
+      execution: { taskSupport: 'optional' },
     },
     {
       async createTask(a, { taskStore }) {

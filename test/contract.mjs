@@ -65,12 +65,17 @@ export async function checkContract(child, workspace) {
       assert.ok(reply.result?.task, JSON.stringify(reply))
       return { taskId: reply.result.task.taskId }
     }
+    const direct = await call('task_wait', { task_id, timeout_secs: 0 })
+    assert.equal(direct.result?.structuredContent?.timed_out, true, JSON.stringify(direct))
     const long = await wait(5)
     const second = await wait(5)
     const timed = await wait(0)
     const timeout = await request('tasks/result', timed)
     assert.equal(timeout.result.structuredContent.timed_out, true)
     await call('task_cancel', { id: task_id })
+    const closed = await call('task_wait', { task_id, timeout_secs: 1 })
+    assert.equal(closed.result.structuredContent.state, 'cancelled')
+    assert.equal(closed.result.structuredContent.timed_out, false)
     for (const pending of [long, second]) {
       const finished = await request('tasks/result', pending)
       assert.equal(finished.result.structuredContent.state, 'cancelled')

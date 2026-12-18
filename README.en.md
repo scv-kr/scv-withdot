@@ -51,13 +51,13 @@ Subscriptions last up to seven days. If `warning` is `no_active_subscription`, a
 ## Updates and tool refresh
 
 - **Follow main.** With the configuration above, npx checks the GitHub default branch when launching the server. Restart all local MCP clients to pick up changes. A running process keeps its existing code.
-- **Pin a version.** Append `#v0.1.5` or a commit SHA to the package spec. Update [prebuilt releases](https://github.com/scv-kr/scv-withdot/releases/latest) and global installations manually.
+- **Pin a version.** Append `#v0.1.6` or a commit SHA to the package spec. Update [prebuilt releases](https://github.com/scv-kr/scv-withdot/releases/latest) and global installations manually.
 - **Refresh tools.** If an upgrade crosses a release marked as requiring a tool refresh, the server prints a one-time notice to stderr on first startup. Reconnect the Dot connector and start a new chat. If your client hides logs, check the message and timestamp under `tool_refresh.last_notice` in `events status`. The last notice remains as history after reconnection. The first tracked startup establishes a baseline. If upgrading from v0.1.0, reconnect once to use `git fetch`.
 
-To try the prebuilt v0.1.5 package, run the following command.
+To try the prebuilt v0.1.6 package, run the following command.
 
 ```sh
-pkg=https://github.com/scv-kr/scv-withdot/releases/download/v0.1.5/scv-withdot-0.1.5.tgz
+pkg=https://github.com/scv-kr/scv-withdot/releases/download/v0.1.6/scv-withdot-0.1.6.tgz
 npx --yes --allow-remote=root --package="$pkg" scv-withdot --help
 ```
 
@@ -109,6 +109,10 @@ The default workspace is `.scv-withdot/dot`. When Dot first claims a task, it fe
 | Follow-up pages | In `task_get`, use `updates_only: true` for a task summary and updates. Set `activity_limit` to 1–500 lines and pass `next_cursor` as `after` while `more` is true. |
 | Progress | Set `compact: true` in `task_get` and pass `next_cursor` as `after` on the next request. Each page includes up to 32 messages. |
 | Delivery failure | CLI commands `task send` and `task wake` exit with code 2 on delivery failure. The message is already stored. Retry with `task wake ID` to avoid duplicates. |
+
+Call `task_wait` with `{"task_id":"…","timeout_secs":5}` to receive the state and result directly. Choose a timeout shorter than your client's request limit (default 300 seconds, range 0–600 for this tool). If `timed_out` is true, the job continues. To check progress, call `task_get` with `{"id":"…","compact":true}`. Omit `updates_only` to read the full `task.result` instead of the `result_head` preview.
+
+MCP Tasks clients can send `{"name":"task_wait","arguments":{"task_id":"…"},"task":{}}` as `tools/call` parameters to receive a handle immediately. Use the returned `task.taskId` for `tasks/get` and `tasks/result`.
 
 ### Reading files and diffs
 
