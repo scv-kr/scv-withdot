@@ -37,5 +37,5 @@
     "dist",
     "README.en.md"
   ],
-  "description": "TypeScript MCP server bridging agy and Dot using MCP Events (task.dispatched)"
+  "description": "An MCP server for reviewing and editing local Git projects with Dot."
 }
