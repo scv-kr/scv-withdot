@@ -1,13 +1,14 @@
 import { createRequire } from 'node:module'
 import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js'
-import { readFileSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
 import { setTimeout as delay } from 'node:timers/promises'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { InMemoryTaskStore } from '@modelcontextprotocol/sdk/experimental/tasks/stores/in-memory.js'
 import { z } from 'zod'
-import { Tasks, assistant, terminal, type Job } from './tasks.js'
+import { retryBusy, Tasks, assistant, terminal, type Job } from './tasks.js'
 import {
   read,
+  readRange,
   write,
   list,
   globFiles,
@@ -16,6 +17,7 @@ import {
   gitFetch,
   currentBranch,
   runExec,
+  serialized,
 } from './workspace.js'
 
 export const {
@@ -39,14 +41,24 @@ function tool<S extends z.ZodRawShape>(
   name: string,
   description: string,
   shape: S,
-  run: (a: z.infer<z.ZodObject<S>>) => Record<string, unknown>,
+  run: (
+    a: z.infer<z.ZodObject<S>>,
+    signal: AbortSignal,
+  ) => Record<string, unknown> | Promise<Record<string, unknown>>,
 ) {
   const schema = z.strictObject(shape)
   server.registerTool(
     name,
     { description, inputSchema: schema },
-    async (a: unknown) => result(run(schema.parse(a))),
+    async (a: unknown, extra: { signal: AbortSignal }) =>
+      result(await run(schema.parse(a), extra.signal)),
   )
+}
+
+function wakeResult(response: ReturnType<Tasks['wake']>, compact?: boolean) {
+  if (!compact) return response
+  const { task, ...receipt } = response
+  return receipt
 }
 
 export function developer(tasks: Tasks, taskStore = new InMemoryTaskStore()) {
@@ -62,7 +74,7 @@ export function developer(tasks: Tasks, taskStore = new InMemoryTaskStore()) {
   tool(
     server,
     'task_create',
-    'Assign a review or edit to Dot. Supply instructions or instructions_file.',
+    'Assign a review or edit in the current project to Dot. Supply instructions or instructions_file. Use compact=true for a receipt.',
     {
       assistant: who,
       kind: z.enum(['review', 'edit']),
@@ -70,19 +82,23 @@ export function developer(tasks: Tasks, taskStore = new InMemoryTaskStore()) {
       workspace_exact: z.boolean().optional(),
       instructions: str.optional(),
       instructions_file: str.optional(),
+      compact: z.boolean().optional(),
     },
-    (a) => {
+    async (a, signal) => {
       if (!!a.instructions === !!a.instructions_file)
         throw Error('Supply exactly one instruction source')
-      const text = a.instructions ?? readFileSync(a.instructions_file!, 'utf8')
+      const text = a.instructions ?? await readFile(a.instructions_file!, { encoding: 'utf8', signal })
       if (!text.trim()) throw Error('Empty instructions')
-      return tasks.create(a.workspace, !!a.workspace_exact, a.kind, text)
+      return wakeResult(
+        await tasks.create(a.workspace, !!a.workspace_exact, a.kind, text, false, signal),
+        a.compact,
+      )
     },
   )
   tool(
     server,
     'task_list',
-    'List Dot tasks oldest first. Prefer summary=true and limit=20 for recent tasks.',
+    'List project tasks oldest first with queue position and idle warnings. Prefer summary=true and limit=20.',
     {
       assistant: who.optional(),
       summary: z.boolean().optional(),
@@ -103,15 +119,17 @@ export function developer(tasks: Tasks, taskStore = new InMemoryTaskStore()) {
         .optional(),
       limit: count.min(1).max(500).optional(),
     },
-    (a) => ({ tasks: tasks.list(a.state, a.limit, a.summary), corrupt: [] }),
+    (a, signal) => retryBusy(() => ({ tasks: tasks.list(a.state, a.limit, a.summary), corrupt: [] }), signal),
   )
   tool(
     server,
     'task_get',
-    'Read status and incremental updates. Prefer compact=true and pass next_cursor as after on subsequent calls.',
+    'Read status and incremental updates. Use compact=true initially, then updates_only=true with after=next_cursor. Set activity_limit to page history.',
     {
       ...id,
       compact: z.boolean().optional(),
+      updates_only: z.boolean().optional(),
+      activity_limit: count.min(1).max(500).optional(),
       after: z
         .strictObject({
           activity: count.optional(),
@@ -119,12 +137,15 @@ export function developer(tasks: Tasks, taskStore = new InMemoryTaskStore()) {
         })
         .optional(),
     },
-    (a) => {
-      const page = tasks.updates(a.id, {
-        activity: a.after?.activity ?? 0,
-        messages: a.after?.messages ?? 0,
-      })
-      return a.compact ? page : { ...page.task, ...page }
+    async (a, signal) => {
+      const page = await retryBusy(() => tasks.updates(
+        a.id,
+        { activity: a.after?.activity ?? 0, messages: a.after?.messages ?? 0 },
+        32,
+        a.activity_limit,
+        a.updates_only,
+      ), signal)
+      return a.compact || a.updates_only ? page : { ...page.task, ...page }
     },
   )
   tool(
@@ -138,27 +159,30 @@ export function developer(tasks: Tasks, taskStore = new InMemoryTaskStore()) {
         .min(1)
         .refine((t) => Buffer.byteLength(t) <= 4096),
     },
-    (a) => {
-      const t = tasks.info(a.id)
-      const seq = tasks.message(t, 'owner', a.text)
+    async (a, signal) => {
+      const t = await retryBusy(() => tasks.info(a.id), signal)
+      const seq = await retryBusy(() => tasks.message(t, 'owner', a.text), signal)
       return {
         id: t.id,
         epoch: t.epoch,
         state: t.state,
         seq,
-        wake: tasks.wake(t).wake,
+        wake: (await retryBusy(() => tasks.wake(t))).wake,
       }
     },
   )
   tool(
     server,
     'task_wake',
-    'Request another wake. Delivery is not a reply.',
-    id,
-    (a) => tasks.wake(tasks.get(a.id)),
+    'Request another wake. Use compact=true for a receipt. Delivery is not a reply.',
+    { ...id, compact: z.boolean().optional() },
+    (a, signal) => retryBusy(() => wakeResult(
+      tasks.wake(a.compact ? tasks.info(a.id) : tasks.get(a.id)),
+      a.compact,
+    ), signal),
   )
   tool(server, 'task_cancel', 'Cancel unfinished work.', id, (a) =>
-    tasks.cancel(a.id),
+    retryBusy(() => tasks.cancel(a.id)),
   )
   tool(
     server,
@@ -171,7 +195,7 @@ export function developer(tasks: Tasks, taskStore = new InMemoryTaskStore()) {
       note: str.optional(),
       id: str.optional(),
     },
-    (a) => {
+    (a, signal) => {
       if (
         a.action === 'close' &&
         a.id &&
@@ -179,7 +203,7 @@ export function developer(tasks: Tasks, taskStore = new InMemoryTaskStore()) {
         !a.assistant &&
         !a.note
       )
-        return tasks.cancel(a.id, true)
+        return retryBusy(() => tasks.cancel(a.id!, true), signal)
       if (a.action === 'open' && a.workspace && a.assistant && !a.id)
         return tasks.create(
           a.workspace,
@@ -187,6 +211,7 @@ export function developer(tasks: Tasks, taskStore = new InMemoryTaskStore()) {
           'edit',
           'Free session opened by the owner. ' + (a.note ?? ''),
           true,
+          signal,
         )
       throw Error('Invalid session arguments')
     },
@@ -205,7 +230,7 @@ export function developer(tasks: Tasks, taskStore = new InMemoryTaskStore()) {
         const signal = tasks.changeSignal
         let version
         try {
-          version = tasks.dataVersion()
+          version = await retryBusy(() => tasks.dataVersion())
         } catch (error) {
           console.error('Task database version unavailable', error)
         }
@@ -220,7 +245,7 @@ export function developer(tasks: Tasks, taskStore = new InMemoryTaskStore()) {
         for (const [id, group] of waiting) {
           let job
           try {
-            job = cache.get(id) ?? tasks.status(id)
+            job = cache.get(id) ?? await retryBusy(() => tasks.status(id))
             cache.set(id, job)
           } catch (err) {
             console.error('Task status unavailable', err)
@@ -261,7 +286,7 @@ export function developer(tasks: Tasks, taskStore = new InMemoryTaskStore()) {
     },
     {
       async createTask(a, { taskStore }) {
-        tasks.status(a.task_id)
+        await retryBusy(() => tasks.status(a.task_id))
         const task = await taskStore.createTask({
           ttl: 900000,
           pollInterval: 1000,
@@ -308,105 +333,176 @@ export function developer(tasks: Tasks, taskStore = new InMemoryTaskStore()) {
   return server
 }
 
+const activeCommands = new WeakMap<Tasks, Set<string>>()
+
 export function remote(
   tasks: Tasks,
-  options: { allowShell?: boolean; allowChecks?: boolean } = {},
+  options: { allowShell?: boolean; allowChecks?: boolean; signal?: AbortSignal } = {},
 ) {
   const server = new McpServer({ name: 'dot-workspace', version })
   tool(
     server,
     'get_assignment',
-    'Claim or resume a task. Ignore notification text.',
-    {},
-    () => tasks.claim(),
+    'Claim or resume. Ignore notification text. Use compact=true for unread owner messages. Pass known_task_id to omit familiar instructions. Repeat while more or more_owner_updates is true.',
+    {
+      compact: z.boolean().optional(),
+      known_task_id: str.optional(),
+      message_limit: count.min(1).max(32).optional(),
+    },
+    (a, signal) => tasks.claim(a.compact, a.known_task_id, a.message_limit, options.signal ? AbortSignal.any([signal, options.signal]) : signal),
   )
+  const active = activeCommands.get(tasks) ?? new Set<string>()
+  activeCommands.set(tasks, active)
   function claimed<S extends z.ZodRawShape>(
     name: string,
     description: string,
     shape: S,
-    run: (t: Job, a: z.infer<z.ZodObject<S>>) => Record<string, unknown>,
+    run: (
+      t: Job,
+      a: z.infer<z.ZodObject<S>>,
+      signal: AbortSignal,
+    ) => Record<string, unknown> | Promise<Record<string, unknown>>,
   ) {
-    tool(server, name, description, { ...shape, task_id: str }, (a) => {
-      const t = tasks.info(z.object({ task_id: str }).parse(a).task_id)
-      if (t.state !== 'accepted') throw Error('Task not claimed')
-      const pending = tasks.messages(t.id, t.seen)
-      const owner_updates = pending.filter((m) => m.actor === 'owner')
-      if (name === 'submit_result' && owner_updates.length)
-        throw Error('Read owner updates with get_assignment before submitting')
-      const data = run(t, z.object(shape).parse(a))
-      if (owner_updates.length) {
-        t.seen += pending.length
-        tasks.save(t, 'updates delivered')
+    tool(server, name, description, { ...shape, task_id: str }, async (a, request) => {
+      const signal = options.signal ? AbortSignal.any([request, options.signal]) : request
+      const id = z.object({ task_id: str }).parse(a).task_id
+      const args = z.object(shape).parse(a)
+      const invoke = async () => {
+        const t = await retryBusy(() => tasks.info(id), signal)
+        if (t.state !== 'accepted') throw Error('Task not claimed')
+        if (name === 'submit_result') {
+          if (active.has(id)) throw Error('A command is still running')
+          if (await retryBusy(() => tasks.hasUpdates(t), signal))
+            throw Error('Read owner updates with get_assignment before submitting')
+        }
+        const data = await run(t, args, signal)
+        if (name === 'run_check' || name === 'run_command') return data
+        if (name === 'submit_result') return { ...data, owner_updates: [] }
+        const event = name === 'git' && data.action === 'fetch' ? 'git fetch' : undefined
+        const updates = await retryBusy(() => tasks.deliverUpdates(id, event, signal))
+        return { ...data, ...updates }
       }
-      return { ...data, owner_updates }
+      if (['write_file', 'edit_file', 'submit_result'].includes(name))
+        return serialized(id, invoke)
+      return invoke()
     })
+  }
+  async function execute(
+    t: Job,
+    signal: AbortSignal,
+    argv: string[],
+    timeout: number,
+    label: string,
+  ) {
+    if (active.has(t.id)) throw Error('A command is still running')
+    active.add(t.id)
+    const controller = new AbortController()
+    const signals = [signal, controller.signal]
+    const poll = setInterval(() => {
+      try {
+        if (tasks.status(t.id).state !== 'accepted') controller.abort()
+      } catch (error) {
+        if ((error as { errcode?: number }).errcode === 5) return
+        controller.abort(error)
+      }
+    }, 100)
+    try {
+      const combined = AbortSignal.any(signals)
+      const outcome = await runExec(
+        t.workspace,
+        argv[0],
+        argv.slice(1),
+        timeout,
+        combined,
+      )
+      const event = `${label} exit=${outcome.exit_code}`
+      return { ...outcome, ...await retryBusy(() => tasks.deliverUpdates(t.id, event, combined)) }
+    } finally {
+      clearInterval(poll)
+      active.delete(t.id)
+    }
   }
   claimed(
     'list_dir',
     'List workspace entries.',
     { path: str.optional() },
-    (t, a) => ({ entries: list(t.workspace, a.path ?? '.') }),
+    async (t, a) => ({ entries: await list(t.workspace, a.path ?? '.') }),
   )
   claimed(
     'read_files',
-    'Read UTF-8 files.',
-    { paths: z.array(str).min(1).max(50) },
-    (t, a) => ({
-      files: a.paths.map((path) => ({
-        path,
-        content: read(t.workspace, path),
-      })),
-    }),
+    'Read UTF-8 files. Optional start_line and end_line are 1-based and inclusive.',
+    {
+      paths: z.array(str).min(1).max(50),
+      start_line: count.min(1).optional(),
+      end_line: count.min(1).optional(),
+    },
+    async (t, a, signal) => {
+      const files = []
+      for (const path of a.paths) {
+        signal.throwIfAborted()
+        const content = a.start_line || a.end_line
+          ? await readRange(t.workspace, path, a.start_line ?? 1, a.end_line, signal)
+          : await read(t.workspace, path)
+        files.push({ path, content })
+      }
+      return { files }
+    },
   )
   claimed(
     'glob_files',
-    'Find workspace files matching a glob pattern.',
+    'Find workspace files matching a glob pattern. Pass next_cursor as cursor for more.',
     {
       pattern: str,
       path: str.optional(),
       max_results: count.min(1).max(500).optional(),
+      cursor: str.optional(),
     },
-    (t, a) =>
-      globFiles(t.workspace, a.pattern, a.path ?? '.', a.max_results ?? 200),
+    (t, a, signal) => globFiles(t.workspace, a.pattern, a.path ?? '.', a.max_results ?? 200, signal, a.cursor),
   )
   claimed(
     'search_files',
-    'Search text or regex in workspace files.',
+    'Search text or regex, including large files. Set context_lines for nearby lines. Pass next_cursor as cursor for more. Check skipped_regex_lines for lines over 8 MiB.',
     {
       query: str,
       path: str.optional(),
       regex: z.boolean().optional(),
+      context_lines: count.max(10).optional(),
       max_results: count.min(1).max(200).optional(),
+      cursor: z.strictObject({ path: str, line: count.min(1) }).optional(),
     },
-    (t, a) =>
+    (t, a, signal) =>
       searchFiles(
         t.workspace,
         a.query,
         a.path ?? '.',
         !!a.regex,
         a.max_results ?? 50,
+        signal,
+        a.cursor,
+        a.context_lines,
       ),
   )
   claimed(
     'git',
-    'Inspect workspace git status, diff, or log. In a managed clone, fetch updates origin/* from the project origin without touching the working tree.',
+    'Inspect git status, diff, or log. For diff pass next_cursor as cursor. In a managed clone, fetch updates origin/* from the project origin without touching the working tree.',
     {
       action: z.enum(['status', 'diff', 'log', 'fetch']),
       path: str.optional(),
       staged: z.boolean().optional(),
+      cursor: z.string().regex(/^\d{1,16}:[a-f0-9]{64}$/).optional(),
       limit: count.min(1).max(50).optional(),
     },
-    (t, a) => {
+    (t, a, signal) => {
+      if (a.cursor && a.action !== 'diff') throw Error('cursor requires diff')
       if (a.action !== 'fetch')
         return gitInfo(t.workspace, a.action, {
           path: a.path,
           staged: a.staged,
+          cursor: a.cursor,
           limit: a.limit,
-        })
+        }, signal)
       if (!t.managed) throw Error('Fetch needs a managed clone')
-      const out = gitFetch(t.workspace)
-      tasks.save(t, 'git fetch')
-      return out
+      return serialized(t.workspace, () => gitFetch(t.workspace, signal))
     },
   )
   if (options.allowChecks) {
@@ -414,17 +510,11 @@ export function remote(
       'run_check',
       'Run a pre-registered workspace check (edit tasks only, opt-in via DOT_ALLOW_CHECKS).',
       { name: str },
-      (t, a) => {
+      async (t, a, signal) => {
         if (t.kind !== 'edit') throw Error('Read only')
-        const check = tasks.getCheck(t.workspace, a.name)
+        const check = await retryBusy(() => tasks.getCheck(t.workspace, a.name), signal)
         if (!check) throw Error('Unknown check: ' + a.name)
-        const outcome = runExec(
-          t.workspace,
-          check.argv[0],
-          check.argv.slice(1),
-          check.timeout_secs,
-        )
-        tasks.save(t, `check ${a.name} exit=${outcome.exit_code}`)
+        const outcome = await execute(t, signal, check.argv, check.timeout_secs, 'check ' + a.name)
         return { name: a.name, ...outcome }
       },
     )
@@ -432,20 +522,14 @@ export function remote(
   if (options.allowShell) {
     claimed(
       'run_command',
-      'Run a shell command in the workspace (opt-in via DOT_ALLOW_SHELL).',
+      'Run a shell command for an edit task (opt-in via DOT_ALLOW_SHELL).',
       {
         command: str.max(4000),
         timeout_secs: count.min(1).max(300).optional(),
       },
-      (t, a) => {
-        const outcome = runExec(
-          t.workspace,
-          '/bin/sh',
-          ['-c', a.command],
-          a.timeout_secs ?? 60,
-        )
-        tasks.save(t, `command exit=${outcome.exit_code}`)
-        return outcome
+      (t, a, signal) => {
+        if (t.kind !== 'edit') throw Error('Read only')
+        return execute(t, signal, ['/bin/sh', '-c', a.command], a.timeout_secs ?? 60, 'command')
       },
     )
   }
@@ -462,9 +546,10 @@ export function remote(
     'edit_file',
     'Replace a unique string.',
     { path: str, old: str, new: z.string() },
-    (t, a) => {
+    async (t, a, signal) => {
       if (t.kind !== 'edit') throw Error('Read only')
-      const text = read(t.workspace, a.path)
+      const text = await read(t.workspace, a.path)
+      signal.throwIfAborted()
       if (
         !text.includes(a.old) ||
         text.indexOf(a.old) !== text.lastIndexOf(a.old)
@@ -481,7 +566,7 @@ export function remote(
     'post_message',
     'Post progress.',
     { text: str.max(4000) },
-    (t, a) => ({ ok: true, seq: tasks.message(t, assistant, a.text) }),
+    (t, a, signal) => retryBusy(() => ({ ok: true, seq: tasks.message(t, assistant, a.text) }), signal),
   )
   claimed(
     'submit_result',
@@ -492,17 +577,20 @@ export function remote(
         .array(z.object({ name: str, outcome: str, detail: str.optional() }))
         .optional(),
     },
-    (t, a) => {
-      const rules = tasks.getRules()
+    async (t, a, signal) => {
+      const rules = await retryBusy(() => tasks.getRules(t.id), signal)
       let branch_warning: string | undefined
       if (rules.branch) {
-        const actual = currentBranch(t.workspace)
+        const actual = await currentBranch(t.workspace, signal)
         if (actual && actual !== rules.branch)
           branch_warning = `Branch mismatch: expected ${rules.branch}, got ${actual}`
       }
       t.result = branch_warning ? { ...a, branch_warning } : a
       t.state = 'completed'
-      tasks.save(t, branch_warning ? `${t.state} (${branch_warning})` : t.state)
+      await retryBusy(() => {
+        if (active.has(t.id)) throw Error('A command is still running')
+        tasks.save(t, branch_warning ? `${t.state} (${branch_warning})` : t.state)
+      }, signal)
       return {
         task_id: t.id,
         state: t.state,

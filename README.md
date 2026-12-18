@@ -34,7 +34,7 @@ Multiple clients share one HTTP server and tunnel. The last disconnect stops bot
 2. 로컬 클라이언트를 시작합니다. `~/.scv-withdot/connection.json`의 `url` 전체를 Dot 커넥터에 등록하세요. 이번에는 `/mcp`까지 포함합니다. OAuth 승인 화면의 콜백 호스트를 확인하고 `approvalKey`를 입력하세요. 키는 채팅에 공유하지 마세요.
 3. Dot에 아래 지시를 전달하고 구독 상태를 확인하세요.
 
-> MCP Events의 `task.dispatched`를 `events/subscribe` 웹훅으로 구독하고 `refreshBefore` 전에 갱신해 주세요. 이벤트가 오면 `get_assignment`를 호출하세요. 작업이 없으면 종료하고, 있으면 `task.id`를 `task_id`로 사용해 지시와 규칙을 따르세요. 매 응답에서 `owner_updates`를 확인하고 완료 후 `submit_result`로 결과를 제출하세요.
+> MCP Events의 `task.dispatched`를 `events/subscribe` 웹훅으로 구독하고 `refreshBefore` 전에 갱신해 주세요. 이벤트가 오면 `get_assignment`를 호출하세요. 작업이 없으면 종료하고, 있으면 `task.id`를 `task_id`로 사용해 지시와 규칙을 따르세요. 매 응답에서 `owner_updates`를 확인하세요. `more` 또는 `more_owner_updates`가 참이면 `get_assignment`를 다시 호출하세요. `submit_result`로 결과를 제출한 뒤 `get_assignment`로 다음 작업을 확인하세요.
 
 ```sh
 npx --yes --allow-git=root github:scv-kr/scv-withdot events status
@@ -45,17 +45,19 @@ npx --yes --allow-git=root github:scv-kr/scv-withdot events status
 ## 업데이트와 도구 갱신
 
 - **최신 main 사용** 위 설정은 서버가 새로 시작될 때 npx가 GitHub 기본 브랜치에서 패키지를 확인합니다. 변경 사항을 받으려면 모든 로컬 MCP 클라이언트를 재시작하세요. 실행 중인 서버에는 즉시 반영되지 않습니다.
-- **버전 고정** 패키지 이름 뒤에 `#v0.1.3`이나 커밋 SHA를 붙이세요. [빌드된 릴리즈](https://github.com/scv-kr/scv-withdot/releases/latest)나 전역 설치본은 직접 업데이트해야 합니다.
+- **버전 고정** 패키지 이름 뒤에 `#v0.1.5`이나 커밋 SHA를 붙이세요. [빌드된 릴리즈](https://github.com/scv-kr/scv-withdot/releases/latest)나 전역 설치본은 직접 업데이트해야 합니다.
 - **도구 갱신** 도구 변경이 표시된 버전을 거쳐 업데이트하면 첫 서버 실행 때 stderr에 한 번 안내합니다. 안내가 보이면 Dot 커넥터를 다시 연결하고 새 대화를 시작하세요. 로그가 숨겨지면 `events status`의 `tool_refresh.last_notice`와 시각을 확인하세요. 마지막 안내는 재연결 후에도 기록으로 남습니다. 첫 실행은 비교 기준을 저장합니다. v0.1.0에서 올라온 경우에는 `git fetch`를 사용하기 전에 한 번 재연결하세요.
 
-빌드된 v0.1.3을 바로 확인하려면 다음 명령을 사용하세요.
+빌드된 v0.1.5을 바로 확인하려면 다음 명령을 사용하세요.
 
 ```sh
-pkg=https://github.com/scv-kr/scv-withdot/releases/download/v0.1.3/scv-withdot-0.1.3.tgz
+pkg=https://github.com/scv-kr/scv-withdot/releases/download/v0.1.5/scv-withdot-0.1.5.tgz
 npx --yes --allow-remote=root --package="$pkg" scv-withdot --help
 ```
 
 ## 작업과 상태 확인
+
+Start the MCP client and CLI in the project directory. The first startup assigns existing tasks to their projects. Set rules again in each project with `scv-withdot rules set`. See [project scope, moves and queue indicators](README.en.md#working-across-projects) and [file ranges, search and diffs](README.en.md#reading-files-and-diffs).
 
 로컬 클라이언트에서 `task_create`에 다음 인수를 전달하세요.
 
@@ -63,12 +65,15 @@ npx --yes --allow-remote=root --package="$pkg" scv-withdot --help
 {"assistant":"dot","kind":"review","workspace":"/absolute/project","instructions":"최신 커밋을 검토해 주세요."}
 ```
 
-기본 작업 공간은 `.scv-withdot/dot`입니다. 새 작업마다 `.scv-withdot/mirror.git`을 통해 원격 변경을 가져오고, 변경 사항이 없는 복제본만 fast-forward합니다. 로컬 수정, 브랜치 분기, upstream 누락, 가져오기 실패 여부는 작업 이력에서 확인하세요. 작업 중 `git`의 `fetch`는 파일을 건드리지 않고 `origin/*`만 갱신합니다. `workspace_exact: true`는 지정한 폴더를 직접 사용하며 자동 갱신과 수동 fetch를 모두 건너뜁니다. `edit` 작업은 해당 폴더에 쓸 수 있습니다.
+기본 작업 공간은 `.scv-withdot/dot`입니다. 작업을 처음 수락할 때 `.scv-withdot/mirror.git`을 통해 원격 변경을 가져오고, 변경 사항이 없는 복제본만 fast-forward합니다. 로컬 수정, 브랜치 분기, upstream 누락, 가져오기 실패 여부는 작업 이력에서 확인하세요. 작업 중 `git`의 `fetch`는 파일을 건드리지 않고 `origin/*`만 갱신합니다. `workspace_exact: true`는 지정한 폴더를 직접 사용하며 자동 갱신과 수동 fetch를 모두 건너뜁니다. `edit` 작업은 해당 폴더에 쓸 수 있습니다.
 
 | 확인할 내용 | 방법 |
 | --- | --- |
 | 최근 진행 중인 작업 | `task_list`에 `{"state":"active","summary":true,"limit":10}` 전달 |
 | 알림과 수락 | `wake_delivered`는 웹훅 전달 성공입니다. `task_get`에서 `accepted_at`과 `delivery_to_claim_ms`를 확인하세요. 5분간 미수락이면 `stale_wake`가 참입니다. |
+| 접수 | `task_create`, `task_wake` → `compact: true` → `task_id`, `state`, `wake` |
+| 수락·재개 | `get_assignment` → `compact: true` → `known_task_id`, `message_limit` (1–32) → `more`, `more_owner_updates` |
+| 추가 조회 | `task_get` → `updates_only: true`, `after: next_cursor`, `activity_limit: 1–500` → `task` (summary), `activity.lines`, `messages`, `more` |
 | 진행 상황 | `task_get`에 `compact: true`를 지정하고 `next_cursor`를 다음 요청의 `after`로 전달하세요. 메시지는 최대 32개씩 반환됩니다. |
 | 전달 실패 | CLI의 `task send`와 `task wake`는 전달 실패 시 종료 코드 2를 반환합니다. 메시지는 이미 저장되므로 `task wake ID`로만 재시도하세요. |
 

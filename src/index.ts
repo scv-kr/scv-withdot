@@ -8,6 +8,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { runCli, setupGuide, usage } from './cli.js'
 import { EventHub } from './events.js'
 import { developer } from './mcp.js'
+import { projectRoot } from './workspace.js'
 import { Tasks } from './tasks.js'
 
 const args = process.argv.slice(2)
@@ -33,8 +34,8 @@ if (args.length === 1 && ['setup', 'help', '--help', '-h'].includes(args[0])) {
   } else await start(dir)
 }
 async function start(dir: string) {
-  const events = new EventHub(join(dir, 'subscriptions.json'))
-  const tasks = new Tasks(join(dir, 'tasks.sqlite'), (t, signal) =>
+  const events = await EventHub.open(join(dir, 'subscriptions.json'))
+  const tasks = await Tasks.open(join(dir, 'tasks.sqlite'), await projectRoot(), (t, signal) =>
     events.dispatch(t, signal),
   )
   const local = developer(tasks)

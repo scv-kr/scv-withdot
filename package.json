@@ -1,7 +1,7 @@
 {
   "name": "scv-withdot",
-  "version": "0.1.4",
-  "dotToolsChangedIn": "0.1.1",
+  "version": "0.1.5",
+  "dotToolsChangedIn": "0.1.5",
   "type": "module",
   "engines": {
     "node": ">=22.13.0"
@@ -12,7 +12,8 @@
   "scripts": {
     "build": "tsc",
     "test": "npm run build && node --test test/*.test.mjs",
-    "prepare": "npm run build"
+    "prepare": "npm run build",
+    "prepack": "npm run build"
   },
   "devDependencies": {
     "@types/express": "^5.0.6",

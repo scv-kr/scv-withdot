@@ -40,7 +40,7 @@ The service tracks clients through `~/.scv-withdot/service.sock`. Keep this path
 2. Start the local client. Register the full `url` from `~/.scv-withdot/connection.json` in Dot, including `/mcp`. Verify the callback host on the OAuth approval page before entering the `approvalKey`. Keep the key out of chat.
 3. Give Dot the following instructions and check the subscription status.
 
-> Subscribe to the `task.dispatched` MCP event through `events/subscribe` in webhook mode. Renew before `refreshBefore`. When an event arrives, call `get_assignment`. Stop if no task is available. Otherwise, use `task.id` as `task_id`, follow the instructions and rules, check `owner_updates` on every response, and call `submit_result` when finished.
+> Subscribe to the `task.dispatched` MCP event through `events/subscribe` in webhook mode. Renew before `refreshBefore`. When an event arrives, call `get_assignment`. Stop if no task is available. Otherwise, use `task.id` as `task_id`, follow the instructions and rules, and check `owner_updates` on every response. Repeat `get_assignment` while `more` or `more_owner_updates` is true. After `submit_result`, call `get_assignment` for the next task.
 
 ```sh
 npx --yes --allow-git=root github:scv-kr/scv-withdot events status
@@ -51,15 +51,43 @@ Subscriptions last up to seven days. If `warning` is `no_active_subscription`, a
 ## Updates and tool refresh
 
 - **Follow main.** With the configuration above, npx checks the GitHub default branch when launching the server. Restart all local MCP clients to pick up changes. A running process keeps its existing code.
-- **Pin a version.** Append `#v0.1.3` or a commit SHA to the package spec. Update [prebuilt releases](https://github.com/scv-kr/scv-withdot/releases/latest) and global installations manually.
+- **Pin a version.** Append `#v0.1.5` or a commit SHA to the package spec. Update [prebuilt releases](https://github.com/scv-kr/scv-withdot/releases/latest) and global installations manually.
 - **Refresh tools.** If an upgrade crosses a release marked as requiring a tool refresh, the server prints a one-time notice to stderr on first startup. Reconnect the Dot connector and start a new chat. If your client hides logs, check the message and timestamp under `tool_refresh.last_notice` in `events status`. The last notice remains as history after reconnection. The first tracked startup establishes a baseline. If upgrading from v0.1.0, reconnect once to use `git fetch`.
 
-To try the prebuilt v0.1.3 package, run the following command.
+To try the prebuilt v0.1.5 package, run the following command.
 
 ```sh
-pkg=https://github.com/scv-kr/scv-withdot/releases/download/v0.1.3/scv-withdot-0.1.3.tgz
+pkg=https://github.com/scv-kr/scv-withdot/releases/download/v0.1.5/scv-withdot-0.1.5.tgz
 npx --yes --allow-remote=root --package="$pkg" scv-withdot --help
 ```
+
+## Working across projects
+
+Start your MCP client and the CLI in the project directory. The closest ancestor containing `.git` defines the project, including when you start in a subdirectory. Outside Git, the launch directory defines the project. Managed clones belong to their original project.
+
+- Local task lists, lookups, changes and rules are scoped to the current project. Other projects’ IDs return `Unknown task`. Create tasks and register checks from the matching project.
+- On first use, the server assigns existing tasks to projects using their workspace paths. Legacy global rules stay in the database and no longer apply automatically. Run `scv-withdot rules set --text "Project rules"` in each project and verify with `scv-withdot rules show`.
+- Dot shares one connection and processes the queue one task at a time. Accepted work must finish or be cancelled before the next project can proceed. Project scoping applies to local tools. It does not sandbox filesystem or shell access by the same OS user.
+
+Git and workspace file operations run asynchronously. File edits and result submission for each task run in order. When the task or event database is busy, the server retries the database operation asynchronously for up to five seconds. Retrying a database write does not repeat a command or webhook delivery.
+
+### Moving a project
+
+Stop active commands and existing clients, move the directory, then run these commands from the new project root.
+
+```sh
+scv-withdot project move --from /absolute/previous/project
+scv-withdot task list
+scv-withdot rules show
+```
+
+The previous path must be absent and the destination must have no existing tasks, rules or checks. A single transaction remaps workspace paths, rules and check registrations while preserving task IDs and history. Move nested Git projects separately from each nested root. The command leaves files, Git remotes and absolute paths embedded in command arguments untouched.
+
+### Queue and idle warnings
+
+Use `task_list`, `task_get`, or CLI `task list` and `task status`. The one-based `queue_position` includes accepted work. Pending work exposes `waiting_secs` and `waiting_reason`. A reason of `assistant_busy` indicates an accepted task, `queued` indicates preceding pending work, and `awaiting_claim` means this task is next. No other project IDs or paths appear.
+
+After 900 seconds of inactivity an accepted task reports `stalled: true`. Tool use and messages count as activity. Status polling and unchanged resumes do not. The warning leaves task state and queue order unchanged.
 
 ## Assign and monitor tasks
 
@@ -69,16 +97,48 @@ Call `task_create` in the local client with these arguments.
 {"assistant":"dot","kind":"review","workspace":"/absolute/project","instructions":"Review the latest commit."}
 ```
 
-The default workspace is `.scv-withdot/dot`. Each new task fetches through `.scv-withdot/mirror.git` and fast-forwards a clean checkout when possible. Check task activity for local edits, diverged history, missing upstreams or fetch failures. During a task, the `git` tool's `fetch` action updates `origin/*` without changing files. Set `workspace_exact: true` to use the supplied directory directly. This disables automatic refresh and manual fetch. An `edit` task can write to that directory.
+The default workspace is `.scv-withdot/dot`. When Dot first claims a task, it fetches through `.scv-withdot/mirror.git` and fast-forwards a clean checkout when possible. Enqueuing work and resuming an accepted task leave the checkout unchanged. Check task activity for local edits, diverged history, missing upstreams or fetch failures. During a task, the `git` tool's `fetch` action updates `origin/*` without changing files. Set `workspace_exact: true` to use the supplied directory directly. This disables automatic refresh and manual fetch. An `edit` task can write to that directory.
 
 | What to check | How |
 | --- | --- |
 | Recent active work | Pass `{"state":"active","summary":true,"limit":10}` to `task_list`. |
 | Delivery and acceptance | `wake_delivered` means the webhook accepted the event. Check `accepted_at` and `delivery_to_claim_ms` in `task_get`. After five minutes without a claim, `stale_wake` becomes true. |
+| Receipts | Use `compact: true` with `task_create` or `task_wake` to omit the task body. |
+| Claim or resume | Use `compact: true` with `get_assignment` for unread owner messages. Pass `known_task_id` when you already have the instructions. Only a matching resumed task omits them. Unchanged polls add no activity. |
+| Read pending instructions | In compact mode, `message_limit` accepts 1–32 and defaults to 32. Repeat `get_assignment` while `more` or another tool’s `more_owner_updates` is true. Message arrays are capped at 64 KiB, except that a single oversized message is delivered whole. |
+| Follow-up pages | In `task_get`, use `updates_only: true` for a task summary and updates. Set `activity_limit` to 1–500 lines and pass `next_cursor` as `after` while `more` is true. |
 | Progress | Set `compact: true` in `task_get` and pass `next_cursor` as `after` on the next request. Each page includes up to 32 messages. |
 | Delivery failure | CLI commands `task send` and `task wake` exit with code 2 on delivery failure. The message is already stored. Retry with `task wake ID` to avoid duplicates. |
 
+### Reading files and diffs
+
+- Pass one-based inclusive `start_line` and `end_line` to `read_files`. For example, `{"task_id":"…","paths":["src/main.ts"],"start_line":20,"end_line":60}` reads lines 20 through 60. Ranges can read up to 1 MiB per file even from a larger file.
+- `glob_files` and `search_files` traverse without a file count cap. While `truncated` is true, pass `next_cursor` as `cursor` with the same arguments. Restart if files change.
+- For `git` with `action: "diff"`, follow the same cursor pattern for pages of up to 64 KiB. Each page recomputes the diff and rejects the cursor if the output changed.
+
+### Searching large text files
+
+`search_files` streams files over 1 MiB in 64 KiB chunks. The following request returns up to three lines from the same file on either side of each matching line in `before` and `after`. Set `context_lines` from 0 to 10. The default is 0. Long lines show up to 300 characters around the first match.
+
+```json
+{"task_id":"…","path":"logs","query":"Database connection failed","context_lines":3,"max_results":20}
+```
+
+Literal searches have no line length limit. Regex searches skip individual lines over 8 MiB in UTF-8 excluding line endings, then continue. UTF-8 and BOM-marked UTF-16LE and UTF-16BE are supported. Detection of unmarked UTF-16 relies on alternating zero bytes near the start and can miss some files.
+
+| Per-page field | Meaning |
+| --- | --- |
+| `scanned_files` | Text files searched |
+| `streamed_files` | Large files attempted, including those later skipped |
+| `skipped_binary` | Files with decoding errors or decoded NUL characters |
+| `skipped_unreadable`, `skipped_directories` | Unreadable files and directories, respectively |
+| `skipped_regex_lines` | Lines over the 8 MiB regex limit |
+
+A file spanning multiple pages counts on each page. Restricted paths are excluded from the counts. Check the skip counts even when `truncated` is false, as that flag only indicates another page of results.
+
 ## Permissions and data
+
+While `run_check` or `run_command` runs, the server can handle other requests. Wait for the command to finish before starting another command or submitting a result for that task. Task cancellation, an HTTP disconnect or server shutdown sends SIGTERM to the command process group, followed by SIGKILL after 300 ms if needed. Processes that detach into a separate session are outside this group. Timeouts return exit code 124 and cancellations return 130.
 
 Set `DOT_LOCK_REGISTRATION=1` to block new OAuth registrations. For edit tasks, `DOT_ALLOW_CHECKS=1` enables registered checks and `DOT_ALLOW_SHELL=1` enables shell commands. All three default to off. Restart after changing the environment. File tools restrict sensitive paths and links. Shell commands are not sandboxed. Enable execution only for trusted projects. Audit logs go to stderr.
 

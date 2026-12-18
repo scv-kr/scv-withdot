@@ -3,7 +3,7 @@ import { lstatSync, readFileSync, writeFileSync } from 'node:fs'
 import { setTimeout as delay } from 'node:timers/promises'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import type { Job, NotifyResult } from './tasks.js'
+import { retryBusy, type Job, type NotifyResult } from './tasks.js'
 
 export const EVENT_NAME = 'task.dispatched'
 const RETAIN = 500
@@ -115,7 +115,18 @@ export class EventHub {
       if (!stat) writeFileSync(path, '', { flag: 'a', mode: 0o600 })
     }
     this.db = new DatabaseSync(path)
-    this.db.exec('PRAGMA busy_timeout=5000')
+    try {
+      this.db.exec('PRAGMA busy_timeout=0')
+      this.initialize(file)
+    } catch (error) {
+      this.db.close()
+      throw error
+    }
+  }
+  static open(file: string, signal?: AbortSignal) {
+    return retryBusy(() => new EventHub(file), signal)
+  }
+  private initialize(file?: string) {
     this.transaction(() => {
       const version = this.db.prepare('PRAGMA user_version').get()!.user_version
       this.db.exec(`CREATE TABLE IF NOT EXISTS tool_refresh(
@@ -355,7 +366,7 @@ export class EventHub {
       const id = createHash('sha256')
         .update(`dot\0${url}\0${EVENT_NAME}`)
         .digest('hex')
-      const initial = this.active()
+      const initial = await retryBusy(() => this.active())
       if (!initial.some((s) => s.id === id) && initial.length >= MAX_SUBS)
         throw new EventRpcError(-32016, 'Subscription limit reached')
       const sub: Subscription = {
@@ -366,11 +377,11 @@ export class EventHub {
         revision: randomBytes(16).toString('hex'),
       }
       const cacheKey = verifiedKey(id, secret)
-      const cached = this.db
+      const cached = await retryBusy(() => this.db
         .prepare('SELECT 1 FROM verified WHERE key=? AND until_ms>?')
-        .get(cacheKey, Date.now())
+        .get(cacheKey, Date.now()))
       if (!cached) await this.verify(sub)
-      return this.transaction(() => {
+      return retryBusy(() => this.transaction(() => {
         const now = Date.now()
         this.db
           .prepare(
@@ -400,7 +411,7 @@ export class EventHub {
           cursor: String(this.end()),
           truncated: false,
         }
-      })
+      }))
     }
     if (method === 'events/unsubscribe') {
       const id =
@@ -410,7 +421,7 @@ export class EventHub {
             ? params.subscriptionId
             : undefined
       if (!id) throw new EventRpcError(-32602, 'Invalid params')
-      this.db.prepare('DELETE FROM subscriptions WHERE id=?').run(id)
+      await retryBusy(() => this.db.prepare('DELETE FROM subscriptions WHERE id=?').run(id))
       return {}
     }
     if (method === 'events/poll') {
@@ -423,7 +434,7 @@ export class EventHub {
       if (!Number.isInteger(since) || since < 0)
         throw new EventRpcError(-32602, 'Invalid params')
       const limit = Math.min(Math.max(Number(params.limit ?? 20) || 20, 1), 50)
-      return this.transaction(() => {
+      return retryBusy(() => this.transaction(() => {
         const total = this.end()
         const base = total - this.retained()
         const start = Math.min(Math.max(since, base), total)
@@ -439,12 +450,12 @@ export class EventHub {
           hasMore: end < total,
           truncated: since < base,
         }
-      }, false)
+      }, false))
     }
     throw new EventRpcError(-32601, 'Method not found')
   }
   async dispatch(task: Job, signal?: AbortSignal): Promise<NotifyResult> {
-    const { event, targets } = this.transaction(() => {
+    const { event, targets } = await retryBusy(() => this.transaction(() => {
       const next = this.end() + 1
       const cursor = String(next)
       const event: DispatchedEvent = {
@@ -460,7 +471,7 @@ export class EventHub {
       this.db.prepare('UPDATE position SET cursor=? WHERE id=1').run(next)
       this.db.prepare('DELETE FROM events WHERE cursor<=?').run(next - RETAIN)
       return { event, targets: this.active() }
-    })
+    }), signal)
     if (!targets.length) return { delivered: false, reason: 'no_subscription' }
     const body = JSON.stringify({
       type: 'event',
@@ -470,33 +481,35 @@ export class EventHub {
     await Promise.all(
       targets.map(async (sub) => {
         for (let attempt = 0; attempt < 5; attempt++) {
+          let res
           try {
             signal?.throwIfAborted()
             if (attempt > 0)
               await delay(200 * 2 ** (attempt - 1), undefined, { signal })
-            const res = await this.sendSigned(sub, event.eventId, body, signal)
-            if (res.status >= 200 && res.status < 300) {
-              ok++
-              return
-            }
-            if (res.status === 410) {
-              this.db
-                .prepare(
-                  "DELETE FROM subscriptions WHERE id=? AND json_extract(data,'$.revision')=?",
-                )
-                .run(sub.id, sub.revision)
-              return
-            }
-            if (
-              res.status >= 300 &&
-              res.status < 500 &&
-              res.status !== 408 &&
-              res.status !== 429
-            )
-              return
+            res = await this.sendSigned(sub, event.eventId, body, signal)
           } catch {
             if (signal?.aborted) return
+            continue
           }
+          if (res.status >= 200 && res.status < 300) {
+            ok++
+            return
+          }
+          if (res.status === 410) {
+            await retryBusy(() => this.db
+              .prepare(
+                "DELETE FROM subscriptions WHERE id=? AND json_extract(data,'$.revision')=?",
+              )
+              .run(sub.id, sub.revision), signal)
+            return
+          }
+          if (
+            res.status >= 300 &&
+            res.status < 500 &&
+            res.status !== 408 &&
+            res.status !== 429
+          )
+            return
         }
       }),
     )

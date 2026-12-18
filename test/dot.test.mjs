@@ -17,6 +17,7 @@ import {
   readFileSync,
   readdirSync,
   renameSync,
+  statSync,
   rmSync,
   writeFileSync,
 } from 'node:fs'
@@ -62,13 +63,14 @@ test(
       '#!/bin/sh\necho https://dot-demo.trycloudflare.com >&2\nexec /bin/sleep 10\n',
       { mode: 0o700 },
     )
-    const child = spawn(process.execPath, ['dist/index.js'], {
+    const ws = join(dir, 'project')
+    mkdirSync(ws)
+    const child = spawn(process.execPath, [join(process.cwd(), 'dist/index.js')], {
+      cwd: ws,
       env: { HOME: dir, PATH: dir, DOT_LOCAL_PORT: '0' },
       stdio: ['pipe', 'pipe', 'inherit'],
     })
     t.after(() => child.kill())
-    const ws = join(dir, 'project')
-    mkdirSync(ws)
     await checkContract(child, ws)
     const conn = JSON.parse(
       readFileSync(join(dir, '.scv-withdot/connection.json'), 'utf8'),
@@ -248,7 +250,7 @@ test('OAuth PKCE, MCP events subscribe/verify/dispatch/poll/unsubscribe, and sec
   // Create task -> triggers signed webhook delivery
   const ws = join(dir, 'repo')
   mkdirSync(ws)
-  const created = tasks.create(ws, true, 'review', 'hello dot')
+  const created = await tasks.create(ws, true, 'review', 'hello dot')
   await new Promise((r) => setTimeout(r, 150))
   assert.equal(received.length, 1)
   assert.equal(received[0].events[0].name, 'task.dispatched')
@@ -362,15 +364,14 @@ test('newest filtered tasks stay chronological and accepted work resumes first',
   const workspace = scratch(t)
   const tasks = new Tasks(':memory:')
   const dev = await connect(t, developer(tasks))
-  const ids = Array.from(
-    { length: 4 },
-    () => tasks.create(workspace, true, 'review', 'job').task_id,
-  )
+  const ids = []
+  for (let i = 0; i < 4; i++)
+    ids.push((await tasks.create(workspace, true, 'review', 'job')).task_id)
   tasks.cancel(ids[1])
   const job = tasks.get(ids[2])
   job.state = 'accepted'
   tasks.save(job, 'accepted')
-  assert.equal(tasks.claim().task.id, ids[2])
+  assert.equal((await tasks.claim()).task.id, ids[2])
   const list = await dev.call('task_list', {
     state: 'active',
     limit: 2,
@@ -384,9 +385,12 @@ test('newest filtered tasks stay chronological and accepted work resumes first',
     (await dev.call('task_list', { state: 'terminal' })).tasks[0].id,
     ids[1],
   )
-  assert.deepEqual((await dev.call('task_list', { state: 'accepted' })).tasks, [
-    tasks.get(ids[2]),
-  ])
+  const [accepted] = (await dev.call('task_list', { state: 'accepted' })).tasks
+  const { queue_position, idle_secs, stalled, ...body } = accepted
+  assert.equal(queue_position, 1)
+  assert.equal(stalled, false)
+  assert.ok(idle_secs >= 0)
+  assert.deepEqual(body, tasks.get(ids[2]))
 })
 
 test('an interrupted migration preserves legacy rows and schema', (t) => {
@@ -522,10 +526,10 @@ test('git fetch refreshes origin refs in the managed project clone', async (t) =
     workspace: project,
     instructions: 'next',
   })
-  assert.equal(run(clone, 'rev-parse', 'HEAD'), v3)
   assert.deepEqual(tasks.get(next.task_id).activity, next.task.activity)
-  assert.ok(next.task.activity.some((l) => l.includes('clone updated')))
-  await agent.call('get_assignment')
+  const claimed = await agent.call('get_assignment')
+  assert.equal(run(clone, 'rev-parse', 'HEAD'), v3)
+  assert.ok(claimed.task.activity.some((l) => l.includes('clone updated')))
   await agent.call('write_file', {
     task_id: next.task_id,
     path: 'README.md',
@@ -544,8 +548,9 @@ test('git fetch refreshes origin refs in the managed project clone', async (t) =
   })
   assert.equal(run(clone, 'rev-parse', 'HEAD'), v3)
   assert.equal(readFileSync(join(clone, 'README.md'), 'utf8'), 'local edit\n')
-  assert.ok(kept.task.activity.some((l) => l.includes('local changes')))
-  await agent.call('get_assignment')
+  const resumed = await agent.call('get_assignment')
+  assert.equal(resumed.task.id, kept.task_id)
+  assert.ok(resumed.task.activity.some((l) => l.includes('local changes')))
   await agent.call('submit_result', { task_id: kept.task_id, summary: 'ok' })
 
   run(clone, ...id, 'commit', '-qam', 'local')
@@ -558,17 +563,17 @@ test('git fetch refreshes origin refs in the managed project clone', async (t) =
   }
   const diverged = await dev.call('task_create', review)
   assert.equal(run(clone, 'rev-parse', 'HEAD'), localHead)
-  assert.match(diverged.task.activity[0], /not a fast-forward/)
+  assert.match((await agent.call('get_assignment')).task.activity.at(-2), /not a fast-forward/)
   await dev.call('task_cancel', { id: diverged.task_id })
 
   run(clone, 'branch', '--unset-upstream')
   const detached = await dev.call('task_create', review)
-  assert.match(detached.task.activity[0], /no upstream/)
+  assert.match((await agent.call('get_assignment')).task.activity.at(-2), /no upstream/)
   await dev.call('task_cancel', { id: detached.task_id })
 
   renameSync(origin, origin + '.offline')
   const offline = await dev.call('task_create', review)
-  assert.match(offline.task.activity[0], /clone not updated/)
+  assert.match((await agent.call('get_assignment')).task.activity.at(-2), /clone not updated/)
   assert.equal(run(clone, 'rev-parse', 'HEAD'), localHead)
   await dev.call('task_cancel', { id: offline.task_id })
 
@@ -748,7 +753,7 @@ test('task_wait skips unchanged status reads and detects another writer', async 
   const db = join(dir, 'tasks.sqlite')
   const tasks = new Tasks(db)
   const other = new Tasks(db)
-  const id = tasks.create(dir, true, 'review', 'test').task_id
+  const id = (await tasks.create(dir, true, 'review', 'test')).task_id
   const status = t.mock.method(tasks, 'status')
   const store = new InMemoryTaskStore()
   t.after(() => store.cleanup())
@@ -861,3 +866,245 @@ test(
     )
   },
 )
+
+test('review remains read only when shell is enabled', async (t) => {
+  const tasks = new Tasks(':memory:')
+  const { task_id } = await tasks.create(scratch(t), true, 'review', 'inspect')
+  const agent = await connect(t, remote(tasks, { allowShell: true }))
+  await agent.call('get_assignment')
+  await assert.rejects(
+    agent.call('run_command', { task_id, command: 'true' }),
+    /Read only/,
+  )
+  tasks.cancel(task_id)
+  const edit = await tasks.create(scratch(t), true, 'edit', 'work')
+  await agent.call('get_assignment')
+  const result = await agent.call('run_command', {
+    task_id: edit.task_id,
+    command: 'true',
+  })
+  assert.equal(result.exit_code, 0)
+})
+
+test('compact receipts, assignment and incremental UTF-8 pages preserve full history', async (t) => {
+  const dir = scratch(t)
+  const tasks = new Tasks(':memory:')
+  const dev = await connect(t, developer(tasks))
+  const agent = await connect(t, remote(tasks))
+  const created = await dev.call('task_create', {
+    assistant: 'dot', kind: 'review', workspace: dir,
+    workspace_exact: true, instructions: '검토'.repeat(2000), compact: true,
+  })
+  const id = created.task_id
+  assert.ok(id && !created.task)
+  assert.ok(!(await dev.call('task_wake', { id, compact: true })).task)
+  await agent.call('get_assignment')
+  await dev.call('task_send', { id, text: '확인' })
+  const claim = await agent.call('get_assignment', { compact: true })
+  assert.equal(claim.task.activity, undefined)
+  assert.deepEqual(claim.task.messages.map(m => m.text), ['확인'])
+  assert.deepEqual((await agent.call('get_assignment', { compact: true })).task.messages, [])
+  tasks.save(tasks.get(id), '작업 완료')
+  const full = await dev.call('task_get', { id })
+  assert.equal(full.instructions, full.task.instructions)
+  const first = await dev.call('task_get', { id, compact: true, activity_limit: 2 })
+  assert.equal(first.activity.lines.length, 2)
+  assert.equal(first.more, true)
+  for (const activity_limit of [0, 501])
+    await assert.rejects(dev.call('task_get', { id, activity_limit }), /activity_limit/)
+  assert.equal(first.instructions, undefined)
+  assert.equal(first.task.instructions, full.instructions)
+  const lines = [...first.activity.lines]
+  let page = first
+  while (page.more) {
+    page = await dev.call('task_get', {
+      id, updates_only: true, activity_limit: 2, after: page.next_cursor,
+    })
+    assert.equal(page.task.instructions, undefined)
+    assert.equal(page.task.id, id)
+    assert.deepEqual(page.messages, [])
+    assert.ok(page.activity.lines.length > 0 && page.activity.lines.length <= 2)
+    lines.push(...page.activity.lines)
+  }
+  assert.deepEqual(lines, full.activity.lines)
+  assert.deepEqual(page.next_cursor, full.next_cursor)
+  assert.ok(JSON.stringify(page).length < JSON.stringify(full).length / 5)
+})
+test(
+  'fixed public origin skips cloudflared and persists OAuth state across restarts',
+  { timeout: 8000 },
+  async (t) => {
+    const dir = scratch(t)
+    const emptyBin = join(dir, 'empty-bin')
+    mkdirSync(emptyBin)
+    const workspace = join(dir, 'project')
+    mkdirSync(workspace)
+    const child = spawn(process.execPath, [join(process.cwd(), 'dist/index.js')], {
+      cwd: workspace,
+      env: {
+        HOME: dir,
+        PATH: emptyBin,
+        DOT_LOCAL_PORT: '0',
+        DOT_PUBLIC_ORIGIN: 'https://fixed.example.com/',
+      },
+      stdio: ['pipe', 'pipe', 'inherit'],
+    })
+    t.after(() => child.kill())
+    await checkContract(child, workspace)
+    const connection = JSON.parse(
+      readFileSync(join(dir, '.scv-withdot/connection.json')),
+    )
+    assert.equal(connection.url, 'https://fixed.example.com/mcp')
+    const exit = once(child, 'exit')
+    child.stdin.end()
+    assert.equal((await exit)[0], 0)
+
+    const bad = spawn(process.execPath, ['dist/index.js'], {
+      env: {
+        HOME: dir,
+        PATH: emptyBin,
+        DOT_LOCAL_PORT: '0',
+        DOT_PUBLIC_ORIGIN: 'http://insecure.example.com',
+      },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    })
+    t.after(() => bad.kill())
+    const [badCode] = await once(bad, 'exit')
+    assert.notEqual(badCode, 0)
+
+    const oauthFile = join(dir, 'oauth.json')
+    const origin = 'https://fixed.example.com'
+    const startApp = async (originUrl, key, options) => {
+      const app = application(originUrl, key, new Tasks(':memory:'), oauthFile, options)
+      const server = app.listen(0, '127.0.0.1')
+      await once(server, 'listening')
+      const base = 'http://127.0.0.1:' + server.address().port
+      return {
+        close: () => new Promise((r) => server.close(r)),
+        send: (path, options) =>
+          fetch(base + path, { redirect: 'manual', ...options }),
+        post: (path, data, headers = {}) =>
+          fetch(base + path, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...headers },
+            body: JSON.stringify(data),
+          }),
+        form: (path, data) =>
+          fetch(base + path, {
+            method: 'POST',
+            redirect: 'manual',
+            body: new URLSearchParams(data),
+          }),
+      }
+    }
+
+    const first = await startApp(origin, 'key-1')
+    t.after(() => first.close())
+    const redirect_uri = 'https://example.invalid/callback'
+    const { client_id } = await (
+      await first.post('/register', {
+        redirect_uris: [redirect_uri],
+        token_endpoint_auth_method: 'none',
+      })
+    ).json()
+    const code_verifier = 'b'.repeat(64)
+    const code_challenge = createHash('sha256')
+      .update(code_verifier)
+      .digest('base64url')
+    const auth = await first.send(
+      '/authorize?' +
+        new URLSearchParams({
+          client_id,
+          redirect_uri,
+          response_type: 'code',
+          code_challenge,
+          code_challenge_method: 'S256',
+          resource: origin + '/mcp',
+        }),
+    )
+    const id = (await auth.text()).match(/name="id" value="([^"]+)"/)?.[1]
+    const approval = await first.form('/approve', { id, key: 'key-1' })
+    const code = new URL(approval.headers.get('location')).searchParams.get(
+      'code',
+    )
+    const token = await (
+      await first.form('/token', {
+        client_id,
+        redirect_uri,
+        code,
+        code_verifier,
+        grant_type: 'authorization_code',
+      })
+    ).json()
+    await first.close()
+    assert.equal(statSync(oauthFile).mode & 0o777, 0o600)
+
+    const second = await startApp(origin, 'key-2', true)
+    t.after(() => second.close())
+    const call = await second.post(
+      '/mcp',
+      { jsonrpc: '2.0', id: 1, method: 'tools/list' },
+      {
+        Authorization: 'Bearer ' + token.access_token,
+        Accept: 'application/json, text/event-stream',
+      },
+    )
+    assert.equal(call.status, 200)
+    const names = (await call.json()).result.tools.map(tool => tool.name)
+    assert.ok(names.includes('run_command'))
+    assert.ok(!names.includes('run_check'))
+    const rotated = await (
+      await second.form('/token', {
+        client_id,
+        refresh_token: token.refresh_token,
+        grant_type: 'refresh_token',
+      })
+    ).json()
+    assert.ok(rotated.access_token && rotated.refresh_token)
+    const call2 = await second.post(
+      '/mcp',
+      { jsonrpc: '2.0', id: 2, method: 'tools/list' },
+      {
+        Authorization: 'Bearer ' + rotated.access_token,
+        Accept: 'application/json, text/event-stream',
+      },
+    )
+    assert.equal(call2.status, 200)
+    await second.close()
+
+    const other = await startApp('https://other.example.com', 'key-3')
+    t.after(() => other.close())
+    const rejected = await other.post(
+      '/mcp',
+      { jsonrpc: '2.0', id: 3, method: 'tools/list' },
+      {
+        Authorization: 'Bearer ' + rotated.access_token,
+        Accept: 'application/json, text/event-stream',
+      },
+    )
+    assert.equal(rejected.status, 401)
+  },
+)
+
+test('last client killed abruptly releases the tunnel and socket', { timeout: 8000 }, async (t) => {
+  const dir = scratch(t)
+  writeFileSync(join(dir, 'cloudflared'), `#!/bin/sh
+echo $$ > "$HOME/tunnel"
+echo https://exit.trycloudflare.com >&2
+exec /bin/sleep 10
+`, { mode: 0o700 })
+  const child = spawn(process.execPath, ['dist/index.js'], {
+    env: { HOME: dir, PATH: dir, DOT_LOCAL_PORT: '0' },
+  })
+  t.after(() => child.kill())
+  await checkContract(child)
+  const pid = Number(readFileSync(join(dir, 'tunnel'), 'utf8'))
+  const exit = once(child, 'exit')
+  child.kill('SIGKILL')
+  await exit
+  await new Promise((resolve) => setTimeout(resolve, 1200))
+  const files = readdirSync(join(dir, '.scv-withdot'))
+  assert.ok(!files.includes('connection.json'))
+  assert.ok(!files.includes('service.sock'))
+  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' })
+})

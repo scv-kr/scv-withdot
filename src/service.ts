@@ -14,7 +14,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { EventHub } from './events.js'
 import { application, nonce, publicOrigin } from './http.js'
 import { dotToolsChangedIn, version } from './mcp.js'
-import { Tasks } from './tasks.js'
+import { retryBusy, Tasks } from './tasks.js'
 import { quickTunnel } from './tunnel.js'
 
 const enabled = (name: string) =>
@@ -26,7 +26,7 @@ const permissions = {
   allowChecks: enabled('DOT_ALLOW_CHECKS'),
   lockRegistration: enabled('DOT_LOCK_REGISTRATION'),
 }
-const settings = JSON.stringify({ version, port, fixed, ...permissions })
+const settings = JSON.stringify({ version, dotToolsChangedIn, port, fixed, ...permissions })
 
 function socketPath(dir: string) {
   const path = join(dir, 'service.sock')
@@ -130,8 +130,8 @@ export async function serve(dir: string) {
   const stale = lstatSync(path, { throwIfNoEntry: false })
   if (stale?.isSocket()) rmSync(path)
   else if (stale) throw Error('Unexpected file at service socket path')
-  const events = new EventHub(join(dir, 'subscriptions.json'))
-  const tasks = new Tasks(join(dir, 'tasks.sqlite'), (t) => events.dispatch(t))
+  const events = await EventHub.open(join(dir, 'subscriptions.json'))
+  const tasks = await Tasks.open(join(dir, 'tasks.sqlite'))
   const controller = new AbortController()
   const listener = createServer()
   const config = join(dir, 'connection.json')
@@ -206,6 +206,7 @@ export async function serve(dir: string) {
       {
         ...permissions,
         events,
+        signal: controller.signal,
         onAudit: announce,
       },
     )
@@ -218,7 +219,10 @@ export async function serve(dir: string) {
     )
     renameSync(tmp, config)
     ready = true
-    notice = events.serverStarted(version, dotToolsChangedIn) ?? undefined
+    notice = await retryBusy(
+      () => events.serverStarted(version, dotToolsChangedIn),
+      controller.signal,
+    ) ?? undefined
     if (notice && clients.size) {
       announce(notice)
       notice = undefined

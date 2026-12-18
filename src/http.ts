@@ -26,7 +26,7 @@ const SUPPORTED_VERSIONS = [
   '2024-11-05',
 ]
 const DOT_INSTRUCTIONS =
-  'After connecting, subscribe to task.dispatched via events/subscribe (webhook) and renew each subscription before its refreshBefore deadline. When you receive a task.dispatched event, call get_assignment, do the requested review or edit within the workspace, check owner_updates on each response, and call submit_result. If task is null, stop.'
+  'After connecting, subscribe to task.dispatched via events/subscribe (webhook) and renew each subscription before its refreshBefore deadline. When you receive a task.dispatched event, call get_assignment, do the requested review or edit within the workspace, check owner_updates on each response, and repeat get_assignment while more or more_owner_updates is true. After submit_result, call get_assignment for the next task. If task is null, stop.'
 
 export const nonce = () => randomBytes(32).toString('base64url')
 function sameSecret(a: unknown, b: string): boolean {
@@ -58,6 +58,7 @@ export type AppOptions = {
   allowShell?: boolean
   allowChecks?: boolean
   lockRegistration?: boolean
+  signal?: AbortSignal
   events?: EventHub
   onAudit?: (line: string) => void
 }
@@ -66,8 +67,9 @@ export function application(
   key: string,
   tasks: Tasks,
   oauthFile?: string,
-  options: AppOptions = {},
+  config: AppOptions | boolean = {},
 ) {
+  const options = typeof config === 'boolean' ? { allowShell: config } : config
   const audit = (event: string, detail = '') => {
     const line = `[audit] ${new Date().toISOString()} ${event}${detail ? ' ' + detail : ''}`
     if (options.onAudit) options.onAudit(line)
@@ -380,11 +382,18 @@ export function application(
         }
         return
       }
+      const disconnected = new AbortController()
       const server = remote(tasks, {
+        signal: options.signal
+          ? AbortSignal.any([options.signal, disconnected.signal])
+          : disconnected.signal,
         allowShell: options.allowShell,
         allowChecks: options.allowChecks,
       })
-      res.on('close', () => void server.close())
+      res.once('close', () => {
+        disconnected.abort()
+        void server.close()
+      })
       const config = { sessionIdGenerator: undefined, enableJsonResponse: true }
       if (
         (method === 'tools/list' || method === 'tools/call') &&
